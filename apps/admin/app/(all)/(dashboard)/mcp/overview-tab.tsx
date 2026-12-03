@@ -282,7 +282,10 @@ export function McpOverviewTab() {
               className="w-full rounded border border-subtle bg-surface-1 p-2"
               placeholder="120/min"
             />
-            <span className="block text-12 text-secondary">Формат: 60/min, 10/s, 1000/hour.</span>
+            <span className="block text-12 text-secondary">
+              Формат: 60/min, 10/s, 1000/hour. Применяется и к активным OAuth-подключениям и пользовательским
+              MCP-токенам.
+            </span>
           </label>
         </div>
 

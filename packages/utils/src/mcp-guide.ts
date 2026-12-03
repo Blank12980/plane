@@ -76,8 +76,8 @@ export const MCP_TOOL_GROUPS: { title: string; scope: string; tools: string[]; d
   {
     title: "Обсуждение",
     scope: "read / comments:write",
-    tools: ["list_comments", "add_comment", "update_comment", "list_activity"],
-    description: "Комментарии (включая ответы в ветках) и история изменений задачи.",
+    tools: ["list_comments", "search_comments", "add_comment", "update_comment", "list_activity"],
+    description: "Поиск и чтение комментариев по задачам/проекту/пространству, ветки ответов и история изменений.",
   },
   {
     title: "Планирование",

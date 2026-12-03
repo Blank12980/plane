@@ -250,7 +250,7 @@ curl -s https://plane.example.com/mcp \
 | Задачи     | `search_work_items`, `get_work_item`, `list_work_items`                                       | read                  |
 |            | `create_work_item`, `update_work_item`, `set_deadline`                                        | issues:write          |
 |            | `delete_work_item` (destructive, требует `confirm: true`)                                     | issues:delete         |
-| Обсуждение | `list_comments`, `list_activity`                                                              | read                  |
+| Обсуждение | `list_comments`, `search_comments`, `list_activity`                                         | read                  |
 |            | `add_comment` (с `reply_to_comment_id` — ответ в ветке), `update_comment`                     | comments:write        |
 |            | `add_link`                                                                                    | issues:write          |
 | Циклы      | `list_cycles` / `create_cycle`, `add_work_items_to_cycle`, `transfer_cycle_work_items`        | read / cycles:write   |
@@ -279,6 +279,7 @@ curl -s https://plane.example.com/mcp \
 
 Добавлены для MCP, доступны и обычным интеграциям:
 
+- `GET /api/v1/workspaces/{slug}/comments/` и `GET /api/v1/workspaces/{slug}/projects/{project_id}/comments/` — поиск и выгрузка комментариев по пространству, проекту или списку задач (`issue_ids`, `author`, `search`, `created_after`, `created_before`, `order_by`).
 - `GET|POST /api/v1/workspaces/{slug}/tags/`, `GET|PATCH|DELETE .../tags/{id}/`
 - `GET|PUT /api/v1/workspaces/{slug}/projects/{project_id}/work-items/{id}/tags/` — `{"tag_ids": [...]}`
 - `GET|POST .../work-items/{id}/worklogs/`, `PATCH|DELETE .../worklogs/{worklog_id}/` —
@@ -329,8 +330,8 @@ curl -s https://plane.example.com/mcp \
 
 Главный выключатель действует на стороне API: при выключенном MCP запросы с MCP-токена и запросы от MCP-сервера
 (заголовок `X-Mcp-Tool`) получают отказ с пояснением. Обычные API-токены продолжают работать для своих интеграций.
-Настройки кэшируются на несколько секунд. Правила применяются при создании токена; уже созданные токены
-администратор отзывает вручную.
+Настройки кэшируются на несколько секунд. Изменение `default_rate_limit` обновляет действующие OAuth-подключения
+и пользовательские MCP-токены; уже созданные токены при необходимости отзываются вручную.
 
 API управления: `GET|PATCH /api/instances/mcp/`, `GET /api/instances/mcp/tokens/`,
 `PATCH|DELETE /api/instances/mcp/tokens/{id}/`, `GET /api/instances/mcp/activity/`,

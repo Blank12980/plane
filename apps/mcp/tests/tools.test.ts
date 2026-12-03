@@ -81,6 +81,7 @@ describe("tool catalogue", () => {
         "list_workspaces",
         "list_worklogs",
         "log_time",
+        "search_comments",
         "search_work_items",
         "set_deadline",
         "set_work_item_tags",
@@ -265,6 +266,58 @@ describe("work item tools", () => {
     expect(api.calls.at(-1)?.query).toMatchObject({ search: "login", limit: "50", workspace_search: "true" });
     expect(data[0]).toMatchObject({ key: "WEB-12", url: "https://pm.example.com/acme/browse/WEB-12/" });
   });
+
+  it("get_work_item can include comments and adds key even for UUID lookups", async () => {
+    const base = `/workspaces/${WS}/projects/${PROJECT_ID}/work-items/${ISSUE_ID}`;
+    const { client } = await connect({
+      [`GET ${base}/comments/`]: () => ({
+        results: [
+          {
+            id: "c1",
+            actor: { id: USER_ID, display_name: "Danila" },
+            comment_html: "<p>Hello</p>",
+            parent: null,
+          },
+        ],
+        next_page_results: false,
+      }),
+    });
+    const { data } = await call(client, "get_work_item", {
+      work_item: ISSUE_ID,
+      project: "WEB",
+      include_comments: true,
+    });
+    expect(data).toMatchObject({
+      id: ISSUE_ID,
+      key: "WEB-12",
+      url: "https://pm.example.com/acme/browse/WEB-12/",
+      comments: [{ id: "c1", actor: { id: USER_ID, display_name: "Danila" }, comment: "Hello" }],
+    });
+  });
+
+  it("list_work_items includes keys, urls, comment counts, server-side filters and caches project lookup", async () => {
+    const { client, api } = await connect({
+      [`GET /workspaces/${WS}/projects/${PROJECT_ID}/work-items/`]: () => ({
+        results: [{ ...issue, comment_count: 4 }],
+        next_page_results: false,
+      }),
+    });
+    const { data } = await call(client, "list_work_items", {
+      project: "WEB",
+      has_comments: true,
+      state_group: "started",
+    });
+    expect(data.results[0]).toMatchObject({
+      id: ISSUE_ID,
+      key: "WEB-12",
+      comment_count: 4,
+      url: "https://pm.example.com/acme/browse/WEB-12/",
+    });
+    const listCall = api.calls.find((c) => c.path.endsWith("/work-items/"));
+    expect(listCall?.query).toMatchObject({ has_comments: "true", state_group: "started" });
+    await call(client, "list_work_items", { project: "WEB" });
+    expect(api.calls.filter((c) => c.path === `/workspaces/${WS}/projects/`)).toHaveLength(1);
+  });
 });
 
 describe("comments, tags and time", () => {
@@ -294,11 +347,11 @@ describe("comments, tags and time", () => {
   });
 
   it("list_comments exposes the thread of every comment", async () => {
-    const { client } = await connect({
+    const { client, api } = await connect({
       [`GET ${base}/comments/`]: () => ({
         results: [
-          { id: "c1", comment_html: "<p>Root</p>", parent: null },
-          { id: "c2", comment_html: "<p>Reply</p>", parent: "c1" },
+          { id: "c1", comment_html: "<p>Root</p>", parent: null, actor: { id: USER_ID, display_name: "Danila" } },
+          { id: "c2", comment_html: "<p>Reply</p>", parent: "c1", actor: { id: USER_ID, display_name: "Danila" } },
         ],
       }),
     });
@@ -307,6 +360,73 @@ describe("comments, tags and time", () => {
       ["c1", null],
       ["c2", "c1"],
     ]);
+    expect(data.results[0].actor).toMatchObject({ id: USER_ID, display_name: "Danila" });
+    expect(api.calls.at(-1)?.query.expand).toBe("actor,mentions,attachments");
+  });
+
+  it("list_comments skips extra work item fetch when UUID + project UUID are given and supports all:true", async () => {
+    const { client, api } = await connect({
+      [`GET ${base}/comments/`]: ({ query }) =>
+        query.cursor
+          ? { results: [{ id: "c2", comment_html: "<p>Second</p>", parent: null }], next_page_results: false }
+          : {
+              results: [{ id: "c1", comment_html: "<p>First</p>", parent: null }],
+              next_page_results: true,
+              next_cursor: "next",
+            },
+    });
+    const { data } = await call(client, "list_comments", {
+      work_item: ISSUE_ID,
+      project: PROJECT_ID,
+      all: true,
+    });
+    expect(data.results.map((c: any) => c.id)).toEqual(["c1", "c2"]);
+    expect(api.calls.map((c) => c.path)).toEqual([`${base}/comments/`, `${base}/comments/`]);
+  });
+
+  it("search_comments queries project or workspace comments in one call", async () => {
+    const { client, api } = await connect({
+      [`GET /workspaces/${WS}/projects/${PROJECT_ID}/comments/`]: () => ({
+        results: [
+          {
+            id: "c10",
+            actor_detail: { id: USER_ID, display_name: "Danila", email: "d@example.com" },
+            issue_detail: { id: ISSUE_ID, key: "WEB-12", name: "Fix login", project_id: PROJECT_ID },
+            comment_html: "<p>Checked</p>",
+            parent: null,
+          },
+        ],
+        next_page_results: false,
+        total_results: 1,
+      }),
+      [`GET /workspaces/${WS}/comments/`]: () => ({
+        results: [],
+        next_page_results: false,
+        total_results: 0,
+      }),
+    });
+    const { data, isError } = await call(client, "search_comments", {
+      project: "WEB",
+      author: "Danila",
+      query: "Checked",
+      work_items: ["WEB-12"],
+    });
+    expect(isError).toBe(false);
+    expect(api.calls.at(-1)?.query).toMatchObject({
+      author: "Danila",
+      search: "Checked",
+      issue_ids: ISSUE_ID,
+      order_by: "-created_at",
+    });
+    expect(data.results[0]).toMatchObject({
+      id: "c10",
+      actor: { id: USER_ID, display_name: "Danila" },
+      work_item: { id: ISSUE_ID, key: "WEB-12", url: "https://pm.example.com/acme/browse/WEB-12/" },
+      comment: "Checked",
+    });
+
+    await call(client, "search_comments", { author: "Danila" });
+    expect(api.calls.at(-1)?.path).toBe(`/workspaces/${WS}/comments/`);
   });
 
   it("set_work_item_tags resolves names", async () => {

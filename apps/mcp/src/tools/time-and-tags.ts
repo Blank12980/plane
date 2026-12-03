@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import { ToolInputError } from "../context";
-import { parseDuration, resolveProject, resolveTags, resolveWorkItem, resolveWorkspace } from "../helpers";
+import { parseDuration, resolveProject, resolveTags, resolveWorkItemRef, resolveWorkspace } from "../helpers";
 import { DESTRUCTIVE, IDEMPOTENT_WRITE, READ_ONLY, WRITE, defineTool } from "./define";
 import { workItemRef } from "./work-items";
 
@@ -79,7 +79,7 @@ export const timeAndTagTools = [
     annotations: IDEMPOTENT_WRITE,
     run: async (args, ctx) => {
       const slug = resolveWorkspace(ctx, args.workspace_slug);
-      const item = await resolveWorkItem(ctx, slug, args.work_item, args.project);
+      const item = await resolveWorkItemRef(ctx, slug, args.work_item, args.project);
       const tagIds = args.tags.length ? await resolveTags(ctx, slug, args.tags) : [];
       const result = await ctx.api.put<{ tags?: Json[] }>(`${base(slug, item.projectId, item.id)}/tags/`, {
         tag_ids: tagIds,
@@ -102,7 +102,7 @@ export const timeAndTagTools = [
     annotations: WRITE,
     run: async (args, ctx) => {
       const slug = resolveWorkspace(ctx, args.workspace_slug);
-      const item = await resolveWorkItem(ctx, slug, args.work_item, args.project);
+      const item = await resolveWorkItemRef(ctx, slug, args.work_item, args.project);
       const created = await ctx.api.post<Json>(`${base(slug, item.projectId, item.id)}/worklogs/`, {
         duration_minutes: parseDuration(args.duration),
         description: args.description ?? "",
@@ -120,7 +120,7 @@ export const timeAndTagTools = [
     annotations: READ_ONLY,
     run: async (args, ctx) => {
       const slug = resolveWorkspace(ctx, args.workspace_slug);
-      const item = await resolveWorkItem(ctx, slug, args.work_item, args.project);
+      const item = await resolveWorkItemRef(ctx, slug, args.work_item, args.project);
       const data = await ctx.api.get<{ total_minutes?: number; results?: Json[] }>(
         `${base(slug, item.projectId, item.id)}/worklogs/`
       );
@@ -143,7 +143,7 @@ export const timeAndTagTools = [
     annotations: IDEMPOTENT_WRITE,
     run: async (args, ctx) => {
       const slug = resolveWorkspace(ctx, args.workspace_slug);
-      const item = await resolveWorkItem(ctx, slug, args.work_item, args.project);
+      const item = await resolveWorkItemRef(ctx, slug, args.work_item, args.project);
       const body: Json = {};
       if (args.duration !== undefined) body.duration_minutes = parseDuration(args.duration);
       if (args.description !== undefined) body.description = args.description;
@@ -165,7 +165,7 @@ export const timeAndTagTools = [
     annotations: DESTRUCTIVE,
     run: async (args, ctx) => {
       const slug = resolveWorkspace(ctx, args.workspace_slug);
-      const item = await resolveWorkItem(ctx, slug, args.work_item, args.project);
+      const item = await resolveWorkItemRef(ctx, slug, args.work_item, args.project);
       await ctx.api.delete(`${base(slug, item.projectId, item.id)}/worklogs/${args.worklog_id}/`);
       return { deleted: true, worklog_id: args.worklog_id };
     },
@@ -189,7 +189,7 @@ export const timeAndTagTools = [
     run: async (args, ctx) => {
       const slug = resolveWorkspace(ctx, args.workspace_slug);
       const projectId = args.project ? await resolveProject(ctx, slug, args.project) : undefined;
-      const issueId = args.work_item ? (await resolveWorkItem(ctx, slug, args.work_item, projectId)).id : undefined;
+      const issueId = args.work_item ? (await resolveWorkItemRef(ctx, slug, args.work_item, projectId)).id : undefined;
       return ctx.api.get(`/workspaces/${slug}/time-report/`, {
         date_from: args.date_from,
         date_to: args.date_to,

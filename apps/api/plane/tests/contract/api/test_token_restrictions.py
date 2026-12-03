@@ -183,7 +183,12 @@ class TestTokenRateLimit:
         url = issues_url(workspace, project)
         assert client.get(url).status_code == status.HTTP_200_OK
         assert client.get(url).status_code == status.HTTP_200_OK
-        assert client.get(url).status_code == status.HTTP_429_TOO_MANY_REQUESTS
+        throttled = client.get(url)
+        assert throttled.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+        assert throttled["X-RateLimit-Remaining"] == "0"
+        assert "X-RateLimit-Reset" in throttled
+        assert throttled.data["error_message"] == "RATE_LIMIT_EXCEEDED"
+        assert throttled.data["retry_after"] >= 1
 
 
 @pytest.mark.contract

@@ -11,6 +11,7 @@ import {
   resolveProject,
   resolveWorkItem,
   resolveWorkItemIds,
+  resolveWorkItemRef,
   resolveWorkspace,
   summarizeWorkItem,
 } from "../helpers";
@@ -221,7 +222,7 @@ export const planningTools = [
       // Intake items are hidden from the regular work item endpoints, so the UUID is used as is.
       const item = isUuid(args.work_item)
         ? { id: args.work_item.trim() }
-        : await resolveWorkItem(ctx, slug, args.work_item, projectId);
+        : await resolveWorkItemRef(ctx, slug, args.work_item, projectId);
       const body: Record<string, unknown> = { status: INTAKE_STATUS[args.action] };
       if (args.action === "snooze") {
         if (!args.snoozed_till) throw new ToolInputError("snoozed_till is required for snooze.");

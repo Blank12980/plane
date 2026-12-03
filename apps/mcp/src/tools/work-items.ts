@@ -8,9 +8,12 @@ import {
   paginated,
   resolveLabels,
   resolveProject,
+  resolveProjectInfo,
   resolveState,
   resolveWorkItem,
+  resolveWorkItemRef,
   resolveWorkspace,
+  summarizeComment,
   summarizeWorkItem,
   textToHtml,
   workItemUrl,
@@ -108,11 +111,12 @@ export const workItemTools = [
     title: "Get work item",
     description:
       "Returns a work item with its description. Accepts a key like WEB-123 or a UUID + project. " +
-      "Optionally includes tags and logged time.",
+      "Optionally includes comments (up to 100), tags, and logged time.",
     scope: "read",
     input: {
       work_item: workItemRef,
       project: project.optional(),
+      include_comments: z.boolean().optional().describe("Include comments (up to 100, oldest first) with authors"),
       include_tags: z.boolean().optional(),
       include_time: z.boolean().optional().describe("Include total logged minutes"),
     },
@@ -127,6 +131,18 @@ export const workItemTools = [
       const key = (result.key as string | undefined) ?? resolved.key;
       if (key) result.url = workItemUrl(ctx, slug, key);
       const base = `/workspaces/${slug}/projects/${resolved.projectId}/work-items/${resolved.id}`;
+      if (args.include_comments) {
+        const commentsData = await ctx.api.get(`${base}/comments/`, {
+          per_page: MAX_PER_PAGE,
+          order_by: "created_at",
+          expand: "actor,mentions,attachments",
+        });
+        const page = paginated(commentsData, (comment) =>
+          summarizeComment(comment, { workspaceSlug: slug, appBaseUrl: ctx.config.appBaseUrl })
+        );
+        result.comments = page.results;
+        if (page.next_cursor) result.comments_next_cursor = page.next_cursor;
+      }
       if (args.include_tags) {
         const tags = await ctx.api.get<{ tags?: Record<string, unknown>[] }>(`${base}/tags/`);
         result.tags = (tags?.tags ?? []).map((tag) => ({ id: tag.id, name: tag.name }));
@@ -142,8 +158,8 @@ export const workItemTools = [
     name: "list_work_items",
     title: "List work items",
     description:
-      "Lists work items of a project, newest first by default, with cursor pagination. " +
-      "Filters state/priority/assignee are applied to the returned page only; use search_work_items for lookups.",
+      "Lists work items of a project, newest first by default, with cursor pagination, item keys (WEB-12), and comment counts. " +
+      "Supports server-side filtering by state, state_group, priority, assignee, label, has_comments, and dates; use search_work_items for text search.",
     scope: "read",
     input: {
       project,
@@ -162,23 +178,44 @@ export const workItemTools = [
         ])
         .optional(),
       state: z.string().uuid().optional().describe("Only keep items in this state id"),
+      state_group: z
+        .enum(["backlog", "unstarted", "started", "completed", "cancelled"])
+        .optional()
+        .describe("Only keep items in this state group"),
       priority: priority.optional(),
       assignee: z.string().uuid().optional().describe("Only keep items assigned to this user id"),
+      label: z.string().uuid().optional().describe("Only keep items with this label id"),
+      has_comments: z.boolean().optional().describe("When true, only return items that have at least one comment"),
+      updated_after: z.string().max(40).optional().describe("ISO date or date-time"),
+      created_after: z.string().max(40).optional().describe("ISO date or date-time"),
     },
     annotations: READ_ONLY,
     run: async (args, ctx) => {
       const slug = resolveWorkspace(ctx, args.workspace_slug);
-      const projectId = await resolveProject(ctx, slug, args.project);
-      const data = await ctx.api.get(`/workspaces/${slug}/projects/${projectId}/work-items/`, {
+      const projectInfo = await resolveProjectInfo(ctx, slug, args.project, { needIdentifier: true });
+      const data = await ctx.api.get(`/workspaces/${slug}/projects/${projectInfo.id}/work-items/`, {
         ...pageQuery(args.per_page, args.cursor),
         order_by: args.order_by,
+        state: args.state,
+        state_group: args.state_group,
+        priority: args.priority,
+        assignee: args.assignee,
+        label: args.label,
+        has_comments: args.has_comments,
+        updated_after: args.updated_after,
+        created_after: args.created_after,
       });
       const page = paginated(data, (item) => item);
       const results = page.results
         .filter((item) => !args.state || item.state === args.state)
         .filter((item) => !args.priority || item.priority === args.priority)
         .filter((item) => !args.assignee || (Array.isArray(item.assignees) && item.assignees.includes(args.assignee)))
-        .map((item) => summarizeWorkItem(item));
+        .map((item) => {
+          const summary = summarizeWorkItem(item, { identifier: projectInfo.identifier });
+          const url = workItemUrl(ctx, slug, summary.key as string | undefined);
+          if (url) summary.url = url;
+          return summary;
+        });
       return { ...page, results };
     },
   }),
@@ -215,7 +252,7 @@ export const workItemTools = [
     annotations: IDEMPOTENT_WRITE,
     run: async (args, ctx) => {
       const slug = resolveWorkspace(ctx, args.workspace_slug);
-      const resolved = await resolveWorkItem(ctx, slug, args.work_item, args.project);
+      const resolved = await resolveWorkItemRef(ctx, slug, args.work_item, args.project);
       const payload = await buildPayload(ctx, slug, resolved.projectId, args);
       if (Object.keys(payload).length === 0) throw new ToolInputError("Nothing to update.");
       const updated = await ctx.api.patch<Record<string, unknown>>(
@@ -234,7 +271,7 @@ export const workItemTools = [
     annotations: IDEMPOTENT_WRITE,
     run: async (args, ctx) => {
       const slug = resolveWorkspace(ctx, args.workspace_slug);
-      const resolved = await resolveWorkItem(ctx, slug, args.work_item, args.project);
+      const resolved = await resolveWorkItemRef(ctx, slug, args.work_item, args.project);
       const updated = await ctx.api.patch<Record<string, unknown>>(
         `/workspaces/${slug}/projects/${resolved.projectId}/work-items/${resolved.id}/`,
         { deadline_at: normalizeDeadline(args.deadline_at) }

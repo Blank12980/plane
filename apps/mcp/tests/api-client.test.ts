@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -25,6 +25,49 @@ describe("GizmoApiClient", () => {
     expect(error.status).toBe(403);
     expect(error.message).toContain("issues:write");
     expect(error.message).toContain("scopes");
+  });
+
+  it("retries short 429 rate limits on GET and surfaces retry_after when wait exceeds budget", async () => {
+    vi.useFakeTimers();
+    try {
+      let okAttempts = 0;
+      const retrying = new GizmoApiClient({
+        baseUrl: "http://api:8000",
+        apiKey: "k",
+        max429RetryWaitMs: 2000,
+        fetch: async () => {
+          okAttempts++;
+          if (okAttempts === 1) {
+            return new Response(
+              JSON.stringify({ error_code: 5900, error_message: "RATE_LIMIT_EXCEEDED", retry_after: 1 }),
+              { status: 429 }
+            );
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      const promise = retrying.get<{ ok: boolean }>("/x/");
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(promise).resolves.toEqual({ ok: true });
+      expect(okAttempts).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const longWait = new GizmoApiClient({
+      baseUrl: "http://api:8000",
+      apiKey: "k",
+      max429RetryWaitMs: 100,
+      fetch: async () =>
+        new Response(JSON.stringify({ error_code: 5900, error_message: "RATE_LIMIT_EXCEEDED" }), {
+          status: 429,
+          headers: { "Retry-After": "12" },
+        }),
+    });
+    const error = (await longWait.get("/x/").catch((e: unknown) => e)) as ApiError;
+    expect(error.status).toBe(429);
+    expect(error.retryAfterSeconds).toBe(12);
+    expect(error.message).toContain("retry after 12 seconds");
   });
 
   it("reports unreachable API and timeouts", async () => {

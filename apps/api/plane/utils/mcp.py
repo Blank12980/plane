@@ -111,7 +111,7 @@ class McpSettingsSerializer(serializers.Serializer):
     def validate_default_rate_limit(self, value):
         if not is_valid_rate(value):
             raise serializers.ValidationError("Use a format like 60/min, 10/s or 1000/hour.")
-        return value
+        return value.strip()
 
 
 class UserMcpTokenSerializer(serializers.Serializer):

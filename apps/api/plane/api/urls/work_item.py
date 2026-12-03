@@ -11,6 +11,7 @@ from plane.api.views import (
     IssueLinkDetailAPIEndpoint,
     IssueCommentListCreateAPIEndpoint,
     IssueCommentDetailAPIEndpoint,
+    WorkspaceCommentListAPIEndpoint,
     IssueActivityListAPIEndpoint,
     IssueActivityDetailAPIEndpoint,
     IssueAttachmentListCreateAPIEndpoint,
@@ -85,6 +86,16 @@ old_url_patterns = [
 
 # New url patterns with work-items as the prefix
 new_url_patterns = [
+    path(
+        "workspaces/<str:slug>/comments/",
+        WorkspaceCommentListAPIEndpoint.as_view(http_method_names=["get"]),
+        name="workspace-comment-list",
+    ),
+    path(
+        "workspaces/<str:slug>/projects/<uuid:project_id>/comments/",
+        WorkspaceCommentListAPIEndpoint.as_view(http_method_names=["get"]),
+        name="project-comment-list",
+    ),
     path(
         "workspaces/<str:slug>/work-items/search/",
         IssueSearchEndpoint.as_view(http_method_names=["get"]),

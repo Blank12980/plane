@@ -88,23 +88,34 @@ export const contextTools = [
     name: "list_members",
     title: "List members",
     description:
-      "Lists members of a project (when project is given) or of the whole workspace (workspace admin only). Use the ids as assignees.",
+      "Lists members of a project (when project is given) or of the whole workspace (workspace admin only). Use the ids as assignees or author filters.",
     scope: "read",
-    input: { project: project.optional() },
+    input: {
+      project: project.optional(),
+      query: z.string().max(100).optional().describe("Optional name or email filter"),
+    },
     annotations: READ_ONLY,
     run: async (args, ctx) => {
       const slug = resolveWorkspace(ctx, args.workspace_slug);
       const path = args.project
         ? `/workspaces/${slug}/projects/${await resolveProject(ctx, slug, args.project)}/members/`
         : `/workspaces/${slug}/members/`;
-      return listOf(await ctx.api.get(path)).map((member) => ({
-        id: member.id ?? member.member,
-        display_name: member.display_name,
-        first_name: member.first_name,
-        last_name: member.last_name,
-        email: member.email,
-        role: member.role,
-      }));
+      const q = args.query?.trim().toLowerCase();
+      return listOf(await ctx.api.get(path))
+        .map((member) => ({
+          id: member.id ?? member.member,
+          display_name: member.display_name,
+          first_name: member.first_name,
+          last_name: member.last_name,
+          email: member.email,
+          role: member.role,
+        }))
+        .filter((member) => {
+          if (!q) return true;
+          return [member.display_name, member.first_name, member.last_name, member.email].some(
+            (field) => typeof field === "string" && field.toLowerCase().includes(q)
+          );
+        });
     },
   }),
   defineTool({

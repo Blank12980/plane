@@ -9,6 +9,23 @@ import os
 from rest_framework.throttling import SimpleRateThrottle
 
 
+def _populate_rate_limit_meta(throttle, request, allowed):
+    now = throttle.timer()
+    if allowed:
+        history = throttle.cache.get(throttle.key, [])
+        while history and history[-1] <= now - throttle.duration:
+            history.pop()
+        available = max(0, throttle.num_requests - len(history))
+        reset_time = int(now + throttle.duration)
+    else:
+        available = 0
+        wait = throttle.wait()
+        reset_time = int(now + (wait if wait is not None else throttle.duration))
+
+    request.META["X-RateLimit-Remaining"] = available
+    request.META["X-RateLimit-Reset"] = reset_time
+
+
 class ApiKeyRateThrottle(SimpleRateThrottle):
     scope = "api_key"
     rate = os.environ.get("API_KEY_RATE_LIMIT", "60/minute")
@@ -24,29 +41,7 @@ class ApiKeyRateThrottle(SimpleRateThrottle):
 
     def allow_request(self, request, view):
         allowed = super().allow_request(request, view)
-
-        if allowed:
-            now = self.timer()
-            # Calculate the remaining limit and reset time
-            history = self.cache.get(self.key, [])
-
-            # Remove old histories
-            while history and history[-1] <= now - self.duration:
-                history.pop()
-
-            # Calculate the requests
-            num_requests = len(history)
-
-            # Check available requests
-            available = self.num_requests - num_requests
-
-            # Unix timestamp for when the rate limit will reset
-            reset_time = int(now + self.duration)
-
-            # Add headers
-            request.META["X-RateLimit-Remaining"] = max(0, available)
-            request.META["X-RateLimit-Reset"] = reset_time
-
+        _populate_rate_limit_meta(self, request, allowed)
         return allowed
 
 
@@ -65,29 +60,7 @@ class ServiceTokenRateThrottle(SimpleRateThrottle):
 
     def allow_request(self, request, view):
         allowed = super().allow_request(request, view)
-
-        if allowed:
-            now = self.timer()
-            # Calculate the remaining limit and reset time
-            history = self.cache.get(self.key, [])
-
-            # Remove old histories
-            while history and history[-1] <= now - self.duration:
-                history.pop()
-
-            # Calculate the requests
-            num_requests = len(history)
-
-            # Check available requests
-            available = self.num_requests - num_requests
-
-            # Unix timestamp for when the rate limit will reset
-            reset_time = int(now + self.duration)
-
-            # Add headers
-            request.META["X-RateLimit-Remaining"] = max(0, available)
-            request.META["X-RateLimit-Reset"] = reset_time
-
+        _populate_rate_limit_meta(self, request, allowed)
         return allowed
 
 
@@ -96,8 +69,8 @@ DEFAULT_TOKEN_RATE_LIMIT = "60/min"
 
 def is_valid_rate(rate):
     try:
-        num, period = rate.split("/")
-        return int(num) > 0 and period[0] in ("s", "m", "h", "d")
+        num, period = rate.strip().split("/", 1)
+        return int(num.strip()) > 0 and period.strip()[0] in ("s", "m", "h", "d")
     except (AttributeError, ValueError, IndexError):
         return False
 
@@ -112,12 +85,15 @@ class TokenRateThrottle(ApiKeyRateThrottle):
     scope = "api_token"
 
     def __init__(self, rate):
-        self.rate = rate
+        self.rate = rate.strip()
         super().__init__()
 
     @classmethod
     def for_token(cls, api_token):
         rate = getattr(api_token, "allowed_rate_limit", None)
-        if not rate or rate == DEFAULT_TOKEN_RATE_LIMIT or not is_valid_rate(rate):
+        if not rate or not isinstance(rate, str):
             return None
-        return cls(rate)
+        normalized = rate.strip()
+        if normalized == DEFAULT_TOKEN_RATE_LIMIT or not is_valid_rate(normalized):
+            return None
+        return cls(normalized)

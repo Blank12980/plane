@@ -1,18 +1,45 @@
+import { createHash } from "node:crypto";
+
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 export type QueryValue = string | number | boolean | undefined | null;
+
+const MAX_AUTO_RETRY_WAIT_MS = 5000;
+const MAX_429_RETRIES = 2;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export function parseRetryAfterSeconds(header: string | null, body: unknown): number | undefined {
+  if (header) {
+    const trimmed = header.trim();
+    if (/^\d+$/.test(trimmed)) return Math.max(1, Number(trimmed));
+    const parsedDate = Date.parse(trimmed);
+    if (!Number.isNaN(parsedDate)) {
+      const diff = Math.ceil((parsedDate - Date.now()) / 1000);
+      if (diff > 0) return diff;
+    }
+  }
+  if (body && typeof body === "object") {
+    const retryAfter = (body as Record<string, unknown>).retry_after;
+    if (typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0) {
+      return Math.ceil(retryAfter);
+    }
+  }
+  return undefined;
+}
 
 export class ApiError extends Error {
   constructor(
     public readonly status: number,
     public readonly body: unknown,
-    public readonly path: string
+    public readonly path: string,
+    public readonly retryAfterSeconds?: number
   ) {
-    super(ApiError.describe(status, body));
+    super(ApiError.describe(status, body, retryAfterSeconds));
     this.name = "ApiError";
   }
 
-  static describe(status: number, body: unknown): string {
+  static describe(status: number, body: unknown, retryAfterSeconds?: number): string {
     let detail = "";
     if (body && typeof body === "object") {
       const record = body as Record<string, unknown>;
@@ -21,6 +48,7 @@ export class ApiError extends Error {
     } else if (typeof body === "string" && body.length > 0) {
       detail = body.slice(0, 300);
     }
+    const retryHint = retryAfterSeconds ? `retry after ${retryAfterSeconds} seconds.` : "retry later.";
     const hint =
       status === 401
         ? "The API token is missing, invalid or expired."
@@ -29,7 +57,7 @@ export class ApiError extends Error {
           : status === 404
             ? "Not found (or not visible to this token)."
             : status === 429
-              ? "Rate limit of this API token exceeded, retry later."
+              ? `Rate limit of this API token exceeded, ${retryHint}`
               : "";
     return [`Gizmo API returned ${status}.`, hint, detail].filter(Boolean).join(" ");
   }
@@ -40,6 +68,8 @@ export interface ApiClientOptions {
   apiKey: string;
   fetch?: FetchLike;
   timeoutMs?: number;
+  /** Maximum Retry-After wait (ms) to automatically sleep & retry on 429 for safe GET requests */
+  max429RetryWaitMs?: number;
   /** Name of the MCP tool doing the call, forwarded for the API audit log */
   toolName?: string;
 }
@@ -48,10 +78,14 @@ export interface ApiClientOptions {
 export class GizmoApiClient {
   private readonly fetchImpl: FetchLike;
   private readonly timeoutMs: number;
+  private readonly max429RetryWaitMs: number;
+  readonly tokenKey: string;
 
   constructor(private readonly options: ApiClientOptions) {
     this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
     this.timeoutMs = options.timeoutMs ?? 20000;
+    this.max429RetryWaitMs = options.max429RetryWaitMs ?? MAX_AUTO_RETRY_WAIT_MS;
+    this.tokenKey = createHash("sha256").update(options.apiKey).digest("hex");
   }
 
   withTool(toolName: string): GizmoApiClient {
@@ -81,15 +115,31 @@ export class GizmoApiClient {
     if (this.options.toolName) headers["X-Mcp-Tool"] = this.options.toolName;
     if (body !== undefined) headers["Content-Type"] = "application/json";
 
+    const url = this.buildUrl(path, query);
+    const upperMethod = method.toUpperCase();
+    const canRetry429 = upperMethod === "GET" || upperMethod === "HEAD";
+    const serializedBody = body === undefined ? undefined : JSON.stringify(body);
+    return this.executeWithRetry<T>(method, path, url, headers, serializedBody, canRetry429, 0);
+  }
+
+  private async executeWithRetry<T>(
+    method: string,
+    path: string,
+    url: string,
+    headers: Record<string, string>,
+    serializedBody: string | undefined,
+    canRetry429: boolean,
+    attempt: number
+  ): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     let response: Response;
     let text: string;
     try {
-      response = await this.fetchImpl(this.buildUrl(path, query), {
+      response = await this.fetchImpl(url, {
         method,
         headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: serializedBody,
         signal: controller.signal,
         redirect: "error",
       });
@@ -112,7 +162,18 @@ export class GizmoApiClient {
         data = text;
       }
     }
-    if (!response.ok) throw new ApiError(response.status, data, path);
+    if (!response.ok) {
+      const retryAfter =
+        response.status === 429 ? parseRetryAfterSeconds(response.headers.get("retry-after"), data) : undefined;
+      if (response.status === 429 && canRetry429 && attempt < MAX_429_RETRIES && this.max429RetryWaitMs > 0) {
+        const waitMs = retryAfter !== undefined ? retryAfter * 1000 : 1000 * (attempt + 1);
+        if (waitMs <= this.max429RetryWaitMs) {
+          await sleep(waitMs);
+          return this.executeWithRetry<T>(method, path, url, headers, serializedBody, canRetry429, attempt + 1);
+        }
+      }
+      throw new ApiError(response.status, data, path, retryAfter);
+    }
     return data as T;
   }
 

@@ -284,3 +284,43 @@ def test_god_mode_counts_tokens_and_recent_tool_calls_without_leaking_secrets(
     assert {row["tool"] for row in activity.json()} == {"list_projects", "add_comment"}
     assert token.token not in activity.content.decode()
     assert admin_client.get(ADMIN_URL + "activity/?limit=oops").status_code == 200
+
+
+def test_updating_default_rate_limit_updates_existing_mcp_and_oauth_tokens(
+    instance_admin, session_client, workspace, create_user, mcp_calls
+):
+    from plane.db.models import OAuthClient, OAuthConnection
+    from plane.utils import oauth
+
+    _, admin_client = instance_admin
+    profile_token_id = create_token(session_client, workspace).json()["id"]
+    custom_cli_token = APIToken.objects.create(
+        user=create_user,
+        workspace=workspace,
+        source="mcp",
+        description="Created with create_agent_token",
+        allowed_rate_limit="30/min",
+    )
+    client_app = OAuthClient.objects.create(client_id="gzo_test", client_name="ChatGPT", redirect_uris=["https://x/cb"])
+    connection = OAuthConnection.objects.create(
+        user=create_user,
+        client=client_app,
+        workspace=workspace,
+        scopes=["read"],
+        refresh_token_hash="h" * 64,
+        refresh_expires_at=timezone.now() + timedelta(days=30),
+    )
+    oauth.issue_tokens(connection, {"default_rate_limit": "120/min", "max_token_days": 30}, first=True)
+    connection.refresh_from_db()
+
+    response = admin_client.patch(ADMIN_URL, {"default_rate_limit": "600/min"}, format="json")
+    assert response.status_code == 200
+    assert APIToken.objects.get(pk=profile_token_id).allowed_rate_limit == "600/min"
+    assert APIToken.objects.get(pk=connection.access_token_id).allowed_rate_limit == "600/min"
+    assert APIToken.objects.get(pk=custom_cli_token.pk).allowed_rate_limit == "30/min"
+
+    per_token = admin_client.patch(f"{TOKENS_URL}{profile_token_id}/", {"allowed_rate_limit": "900/min"}, format="json")
+    assert per_token.status_code == 200
+    assert per_token.json()["allowed_rate_limit"] == "900/min"
+    bad = admin_client.patch(f"{TOKENS_URL}{profile_token_id}/", {"allowed_rate_limit": "nope"}, format="json")
+    assert bad.status_code == 400

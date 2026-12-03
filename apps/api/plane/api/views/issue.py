@@ -3,6 +3,7 @@
 # See the LICENSE file for details.
 
 # Python imports
+from datetime import datetime, time
 import json
 import uuid
 import re
@@ -19,16 +20,20 @@ from django.db.models import (
     Func,
     Max,
     OuterRef,
+    Prefetch,
     Q,
     Value,
     When,
     Subquery,
 )
 from django.utils import timezone
+from django.utils.dateparse import parse_date, parse_datetime
 from django.conf import settings
 
 # Third party imports
 from rest_framework import status
+from rest_framework.exceptions import ParseError, PermissionDenied
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 # drf-spectacular imports
@@ -44,6 +49,7 @@ from plane.api.serializers import (
     IssueAttachmentSerializer,
     IssueActivitySerializer,
     IssueCommentSerializer,
+    WorkspaceIssueCommentSerializer,
     IssueLinkSerializer,
     IssueSerializer,
     LabelSerializer,
@@ -54,6 +60,7 @@ from plane.api.serializers import (
     IssueLinkUpdateSerializer,
     LabelCreateUpdateSerializer,
 )
+from plane.api.serializers.issue import load_comment_mentions_map
 from plane.app.permissions import (
     ProjectEntityPermission,
     ProjectLitePermission,
@@ -64,6 +71,8 @@ from plane.utils.project_access import projects_for_user, is_workspace_admin, ha
 from plane.db.models import (
     Issue,
     IssueActivity,
+    IssueAssignee,
+    IssueLabel,
     FileAsset,
     IssueComment,
     IssueLink,
@@ -71,7 +80,9 @@ from plane.db.models import (
     Project,
     ProjectMember,
     CycleIssue,
+    StateGroup,
     Workspace,
+    WorkspaceMember,
 )
 from plane.settings.storage import S3Storage
 from plane.bgtasks.storage_metadata_task import get_asset_object_metadata
@@ -146,6 +157,147 @@ from plane.utils.openapi import (
     WORKSPACE_NOT_FOUND_RESPONSE,
 )
 from plane.bgtasks.work_item_link_task import crawl_work_item_link_title
+
+
+def _parse_uuid_list(raw_value, name, *, max_items=100):
+    items = [item.strip() for item in str(raw_value).split(",") if item.strip()]
+    if len(items) > max_items:
+        raise ParseError(detail=f"Too many {name} values (max {max_items}).")
+    parsed = []
+    for item in items:
+        try:
+            parsed.append(str(uuid.UUID(item)))
+        except ValueError:
+            raise ParseError(detail=f"Invalid {name} UUID.")
+    return list(dict.fromkeys(parsed))
+
+
+def _parse_iso_datetime(raw_value, name, *, end_of_day=False):
+    if not raw_value:
+        return None
+    value = str(raw_value).strip()
+    dt = parse_datetime(value)
+    if dt is not None:
+        if timezone.is_naive(dt):
+            dt = timezone.make_aware(dt, timezone.get_current_timezone())
+        return dt
+    d = parse_date(value)
+    if d is not None:
+        return timezone.make_aware(
+            datetime.combine(d, time.max if end_of_day else time.min),
+            timezone.get_current_timezone(),
+        )
+    raise ParseError(detail=f"Invalid {name} value. Use ISO-8601 date or datetime.")
+
+
+def _apply_comment_filters(queryset, request):
+    actor_param = request.query_params.get("actor_id") or request.query_params.get("actor")
+    if actor_param:
+        actor_ids = _parse_uuid_list(actor_param, "actor_id", max_items=50)
+        queryset = queryset.filter(actor_id__in=actor_ids)
+
+    author = (request.query_params.get("author") or "").strip()
+    if author:
+        try:
+            queryset = queryset.filter(actor_id=str(uuid.UUID(author)))
+        except ValueError:
+            queryset = queryset.filter(
+                Q(actor__display_name__icontains=author)
+                | Q(actor__first_name__icontains=author)
+                | Q(actor__last_name__icontains=author)
+                | Q(actor__email__icontains=author)
+                | Q(actor__username__icontains=author)
+            )
+
+    search = (request.query_params.get("search") or "").strip()
+    if search:
+        queryset = queryset.filter(comment_stripped__icontains=search)
+
+    access = (request.query_params.get("access") or "").strip().upper()
+    if access:
+        if access not in ("INTERNAL", "EXTERNAL"):
+            raise ParseError(detail="Invalid access parameter.")
+        queryset = queryset.filter(access=access)
+
+    created_after = _parse_iso_datetime(request.query_params.get("created_after"), "created_after")
+    if created_after is not None:
+        queryset = queryset.filter(created_at__gte=created_after)
+
+    created_before = _parse_iso_datetime(request.query_params.get("created_before"), "created_before", end_of_day=True)
+    if created_before is not None:
+        queryset = queryset.filter(created_at__lte=created_before)
+
+    updated_after = _parse_iso_datetime(request.query_params.get("updated_after"), "updated_after")
+    if updated_after is not None:
+        queryset = queryset.filter(updated_at__gte=updated_after)
+
+    return queryset
+
+
+def _apply_issue_filters(queryset, request):
+    filtered = False
+    state_param = request.GET.get("state")
+    if state_param:
+        state_ids = _parse_uuid_list(state_param, "state", max_items=50)
+        if state_ids:
+            queryset = queryset.filter(state_id__in=state_ids)
+            filtered = True
+
+    state_group_param = request.GET.get("state_group")
+    if state_group_param:
+        groups = [item.strip() for item in state_group_param.split(",") if item.strip()]
+        if groups:
+            queryset = queryset.filter(state__group__in=groups)
+            filtered = True
+
+    priority_param = request.GET.get("priority")
+    if priority_param:
+        priorities = [item.strip() for item in priority_param.split(",") if item.strip()]
+        if priorities:
+            queryset = queryset.filter(priority__in=priorities)
+            filtered = True
+
+    assignee_param = request.GET.get("assignee")
+    if assignee_param:
+        assignee_ids = _parse_uuid_list(assignee_param, "assignee", max_items=50)
+        if assignee_ids:
+            queryset = queryset.filter(
+                Exists(IssueAssignee.objects.filter(issue_id=OuterRef("id"), assignee_id__in=assignee_ids))
+            )
+            filtered = True
+
+    label_param = request.GET.get("label")
+    if label_param:
+        label_ids = _parse_uuid_list(label_param, "label", max_items=50)
+        if label_ids:
+            queryset = queryset.filter(
+                Exists(IssueLabel.objects.filter(issue_id=OuterRef("id"), label_id__in=label_ids))
+            )
+            filtered = True
+
+    has_comments = (request.GET.get("has_comments") or "").strip().lower()
+    if has_comments in ("true", "1", "yes"):
+        queryset = queryset.filter(
+            Exists(IssueComment.objects.filter(issue_id=OuterRef("id"), deleted_at__isnull=True))
+        )
+        filtered = True
+    elif has_comments in ("false", "0", "no"):
+        queryset = queryset.filter(
+            ~Exists(IssueComment.objects.filter(issue_id=OuterRef("id"), deleted_at__isnull=True))
+        )
+        filtered = True
+
+    created_after = _parse_iso_datetime(request.GET.get("created_after"), "created_after")
+    if created_after is not None:
+        queryset = queryset.filter(created_at__gte=created_after)
+        filtered = True
+
+    updated_after = _parse_iso_datetime(request.GET.get("updated_after"), "updated_after")
+    if updated_after is not None:
+        queryset = queryset.filter(updated_at__gte=updated_after)
+        filtered = True
+
+    return queryset, filtered
 
 
 def user_has_issue_permission(user_id, project_id, issue=None, allowed_roles=None, allow_creator=True):
@@ -232,15 +384,24 @@ class WorkspaceIssueAPIEndpoint(BaseAPIView):
         This endpoint provides workspace-level access to work items.
         """
         if issue_identifier and project_identifier:
-            issue = Issue.issue_objects.annotate(
-                sub_issues_count=Issue.issue_objects.filter(parent=OuterRef("id"))
-                .order_by()
-                .annotate(count=Func(F("id"), function="Count"))
-                .values("count")
-            ).get(
-                workspace__slug=slug,
-                project__identifier=project_identifier,
-                sequence_id=issue_identifier,
+            issue = (
+                Issue.issue_objects.annotate(
+                    sub_issues_count=Issue.issue_objects.filter(parent=OuterRef("id"))
+                    .order_by()
+                    .annotate(count=Func(F("id"), function="Count"))
+                    .values("count")
+                )
+                .annotate(
+                    comment_count=IssueComment.objects.filter(issue=OuterRef("id"), deleted_at__isnull=True)
+                    .order_by()
+                    .annotate(count=Func(F("id"), function="Count"))
+                    .values("count")
+                )
+                .get(
+                    workspace__slug=slug,
+                    project__identifier=project_identifier,
+                    sequence_id=issue_identifier,
+                )
             )
             return Response(
                 IssueSerializer(issue, fields=self.fields, expand=self.expand).data,
@@ -352,9 +513,18 @@ class IssueListCreateAPIEndpoint(BaseAPIView):
                 .annotate(count=Func(F("id"), function="Count"))
                 .values("count")
             )
+            .annotate(
+                comment_count=IssueComment.objects.filter(issue=OuterRef("id"), deleted_at__isnull=True)
+                .order_by()
+                .annotate(count=Func(F("id"), function="Count"))
+                .values("count")
+            )
         )
 
-        total_issue_queryset = Issue.issue_objects.filter(project_id=project_id, workspace__slug=slug)
+        issue_queryset, is_filtered = _apply_issue_filters(issue_queryset, request)
+        total_issue_queryset = (
+            None if is_filtered else Issue.issue_objects.filter(project_id=project_id, workspace__slug=slug)
+        )
 
         # Priority Ordering
         if order_by_param == "priority" or order_by_param == "-priority":
@@ -551,12 +721,21 @@ class IssueDetailAPIEndpoint(BaseAPIView):
         Supports filtering, ordering, and field selection through query parameters.
         """
 
-        issue = Issue.issue_objects.annotate(
-            sub_issues_count=Issue.issue_objects.filter(parent=OuterRef("id"))
-            .order_by()
-            .annotate(count=Func(F("id"), function="Count"))
-            .values("count")
-        ).get(workspace__slug=slug, project_id=project_id, pk=pk)
+        issue = (
+            Issue.issue_objects.annotate(
+                sub_issues_count=Issue.issue_objects.filter(parent=OuterRef("id"))
+                .order_by()
+                .annotate(count=Func(F("id"), function="Count"))
+                .values("count")
+            )
+            .annotate(
+                comment_count=IssueComment.objects.filter(issue=OuterRef("id"), deleted_at__isnull=True)
+                .order_by()
+                .annotate(count=Func(F("id"), function="Count"))
+                .values("count")
+            )
+            .get(workspace__slug=slug, project_id=project_id, pk=pk)
+        )
         return Response(
             IssueSerializer(issue, fields=self.fields, expand=self.expand).data,
             status=status.HTTP_200_OK,
@@ -1340,9 +1519,9 @@ class IssueCommentListCreateAPIEndpoint(BaseAPIView):
 
     def get_queryset(self):
         order_by = self.request.query_params.get("order_by", "-created_at")
-        if order_by not in ("created_at", "-created_at"):
+        if order_by not in ("created_at", "-created_at", "updated_at", "-updated_at"):
             order_by = "-created_at"
-        return (
+        queryset = (
             IssueComment.objects.filter(workspace__slug=self.kwargs.get("slug"))
             .filter(project_id=self.kwargs.get("project_id"))
             .filter(issue_id=self.kwargs.get("issue_id"))
@@ -1361,9 +1540,19 @@ class IssueCommentListCreateAPIEndpoint(BaseAPIView):
                     )
                 )
             )
-            .order_by(order_by, "id")
-            .distinct()
         )
+        if "attachments" in (self.expand or []):
+            queryset = queryset.prefetch_related(
+                Prefetch(
+                    "assets",
+                    queryset=FileAsset.objects.filter(
+                        entity_type=FileAsset.EntityTypeContext.COMMENT_ATTACHMENT,
+                        is_uploaded=True,
+                    ),
+                )
+            )
+        queryset = _apply_comment_filters(queryset, self.request)
+        return queryset.order_by(order_by, "id").distinct()
 
     @issue_comment_docs(
         operation_id="list_work_item_comments",
@@ -1391,12 +1580,21 @@ class IssueCommentListCreateAPIEndpoint(BaseAPIView):
 
         Retrieve all comments for a work item.
         """
+        expand = self.expand or []
+
+        def serialize(issue_comments):
+            comments = list(issue_comments)
+            context = {}
+            if "mentions" in expand:
+                context["mentions_map"] = load_comment_mentions_map(comments)
+            return IssueCommentSerializer(
+                comments, many=True, fields=self.fields, expand=self.expand, context=context
+            ).data
+
         return self.paginate(
             request=request,
             queryset=(self.get_queryset()),
-            on_results=lambda issue_comments: (
-                IssueCommentSerializer(issue_comments, many=True, fields=self.fields, expand=self.expand).data
-            ),
+            on_results=serialize,
         )
 
     @issue_comment_docs(
@@ -1665,6 +1863,93 @@ class IssueCommentDetailAPIEndpoint(BaseAPIView):
             epoch=int(timezone.now().timestamp()),
         )
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class WorkspaceCommentListAPIEndpoint(BaseAPIView):
+    """List and search comments across accessible projects, one project, or a batch of work items."""
+
+    serializer_class = WorkspaceIssueCommentSerializer
+    model = IssueComment
+    use_read_replica = True
+
+    def get_permissions(self):
+        if "project_id" in self.kwargs:
+            return [ProjectLitePermission()]
+        return [IsAuthenticated()]
+
+    def get(self, request, slug, project_id=None):
+        if project_id is None:
+            if not is_workspace_admin(request.user, slug) and not WorkspaceMember.objects.filter(
+                workspace__slug=slug,
+                member=request.user,
+                is_active=True,
+                is_instance_admin_access=False,
+                role__gt=ROLE.CLIENT.value,
+            ).exists():
+                raise PermissionDenied("You do not have access to this workspace.")
+
+        accessible_projects = projects_for_user(request.user, slug).values("pk")
+        queryset = (
+            IssueComment.objects.filter(
+                workspace__slug=slug,
+                project_id__in=accessible_projects,
+                project__archived_at__isnull=True,
+                issue__deleted_at__isnull=True,
+                issue__archived_at__isnull=True,
+                issue__is_draft=False,
+            )
+            .exclude(issue__state__group=StateGroup.TRIAGE.value)
+            .select_related("workspace", "project", "issue", "actor")
+            .prefetch_related(
+                Prefetch(
+                    "assets",
+                    queryset=FileAsset.objects.filter(
+                        entity_type=FileAsset.EntityTypeContext.COMMENT_ATTACHMENT,
+                        is_uploaded=True,
+                    ),
+                )
+            )
+            .annotate(
+                is_member=Exists(
+                    ProjectMember.objects.filter(
+                        workspace__slug=slug,
+                        project_id=OuterRef("project_id"),
+                        member_id=request.user.id,
+                        is_active=True,
+                    )
+                )
+            )
+        )
+
+        target_project_id = project_id or request.query_params.get("project_id")
+        if target_project_id:
+            queryset = queryset.filter(project_id=target_project_id)
+
+        raw_issues = request.query_params.get("issue_ids") or request.query_params.get("issue_id")
+        if raw_issues:
+            issue_ids = _parse_uuid_list(raw_issues, "issue_id", max_items=100)
+            if issue_ids:
+                queryset = queryset.filter(issue_id__in=issue_ids)
+
+        queryset = _apply_comment_filters(queryset, request)
+
+        order_by = request.query_params.get("order_by", "-created_at")
+        if order_by not in ("created_at", "-created_at", "updated_at", "-updated_at"):
+            order_by = "-created_at"
+        queryset = queryset.order_by(order_by, "id")
+
+        def serialize(issue_comments):
+            comments = list(issue_comments)
+            mentions_map = load_comment_mentions_map(comments)
+            return WorkspaceIssueCommentSerializer(
+                comments,
+                many=True,
+                fields=self.fields,
+                expand=self.expand,
+                context={"mentions_map": mentions_map, "include_mentions": True, "include_attachments": True},
+            ).data
+
+        return self.paginate(request=request, queryset=queryset, on_results=serialize)
 
 
 class IssueActivityListAPIEndpoint(BaseAPIView):

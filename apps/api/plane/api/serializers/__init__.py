@@ -16,6 +16,7 @@ from .issue import (
     LabelSerializer,
     IssueLinkSerializer,
     IssueCommentSerializer,
+    WorkspaceIssueCommentSerializer,
     IssueAttachmentSerializer,
     IssueActivitySerializer,
     IssueExpandSerializer,

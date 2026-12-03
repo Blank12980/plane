@@ -22,8 +22,9 @@ from rest_framework.response import Response
 
 # Module imports
 from .base import BaseAPIView
+from plane.api.rate_limit import is_valid_rate
 from plane.db.models import APIActivityLog, APIToken
-from plane.db.models.api import API_TOKEN_SCOPES
+from plane.db.models.api import API_TOKEN_SCOPES, API_TOKEN_SOURCE_MCP, API_TOKEN_SOURCE_OAUTH
 from plane.license.api.permissions import InstanceAdminPermission
 from plane.license.models import McpSettings
 from plane.utils import oauth
@@ -109,10 +110,19 @@ class McpSettingsEndpoint(BaseAPIView):
         serializer = McpSettingsSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         row = McpSettings.load()
+        old_rate = row.default_rate_limit
         for field, value in serializer.validated_data.items():
             setattr(row, field, value)
         row.updated_by = request.user
         row.save()
+        if "default_rate_limit" in serializer.validated_data and row.default_rate_limit != old_rate:
+            new_rate = row.default_rate_limit
+            # Apply the updated policy rate limit immediately to active OAuth connections and
+            # profile-created MCP tokens (instead of leaving them stuck on the old limit).
+            APIToken.objects.filter(source=API_TOKEN_SOURCE_OAUTH).update(allowed_rate_limit=new_rate)
+            APIToken.objects.filter(source=API_TOKEN_SOURCE_MCP).filter(
+                Q(allowed_rate_limit=old_rate) | Q(description="Created in the profile settings for an MCP client")
+            ).update(allowed_rate_limit=new_rate)
         invalidate_mcp_policy()
         return Response(self.payload(), status=status.HTTP_200_OK)
 
@@ -128,10 +138,27 @@ class McpTokensEndpoint(BaseAPIView):
 
     def patch(self, request, pk):
         token = get_object_or_404(APIToken.objects.select_related("user", "workspace"), pk=pk, source="mcp")
-        if "is_active" not in request.data or not isinstance(request.data["is_active"], bool):
-            return Response({"error": "is_active (true/false) is required"}, status=status.HTTP_400_BAD_REQUEST)
-        token.is_active = request.data["is_active"]
-        token.save(update_fields=["is_active", "updated_at"])
+        update_fields = []
+        if "is_active" in request.data:
+            if not isinstance(request.data["is_active"], bool):
+                return Response({"error": "is_active (true/false) is required"}, status=status.HTTP_400_BAD_REQUEST)
+            token.is_active = request.data["is_active"]
+            update_fields.append("is_active")
+        if "allowed_rate_limit" in request.data:
+            rate = request.data["allowed_rate_limit"]
+            if not isinstance(rate, str) or not is_valid_rate(rate):
+                return Response(
+                    {"error": "Use a format like 60/min, 10/s or 1000/hour."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            token.allowed_rate_limit = rate.strip()
+            update_fields.append("allowed_rate_limit")
+        if not update_fields:
+            return Response(
+                {"error": "Provide is_active or allowed_rate_limit."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        token.save(update_fields=[*update_fields, "updated_at"])
         return Response(token_payload(token), status=status.HTTP_200_OK)
 
     def delete(self, request, pk):

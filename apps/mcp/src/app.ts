@@ -2,6 +2,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import express, { type NextFunction, type Request, type Response } from "express";
 
 import { GizmoApiClient, type FetchLike } from "./api-client";
+import { LookupCache } from "./context";
 import type { McpConfig } from "./env";
 import { bearerChallenge, isOAuthToken, TokenVerifier } from "./oauth";
 import { createMcpServer, SERVER_NAME, SERVER_VERSION } from "./server";
@@ -46,6 +47,7 @@ export function createApp({ config, fetch }: AppOptions): express.Express {
   const router = express.Router();
   router.use(originGuard(config.allowedOrigins));
   const verifier = new TokenVerifier(config, fetch);
+  const lookupCache = new LookupCache();
 
   router.get("/health", (_req, res) => {
     res.json({ status: "OK", name: SERVER_NAME, version: SERVER_VERSION });
@@ -98,6 +100,7 @@ export function createApp({ config, fetch }: AppOptions): express.Express {
       api,
       config,
       headerWorkspaceSlug: typeof workspaceHeader === "string" ? workspaceHeader : tokenWorkspace,
+      lookupCache,
     });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {

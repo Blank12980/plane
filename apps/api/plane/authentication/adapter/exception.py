@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # See the LICENSE file for details.
 
+# Python imports
+import math
+
 # Third party imports
 from rest_framework.views import exception_handler
 from rest_framework.exceptions import NotAuthenticated
@@ -23,9 +26,12 @@ def auth_exception_handler(exc, context):
 
     # Check if an Throttled exception is raised.
     if isinstance(exc, Throttled):
+        wait = getattr(exc, "wait", None)
+        payload = {"retry_after": max(1, math.ceil(wait))} if wait is not None else {}
         exc = AuthenticationException(
             error_code=AUTHENTICATION_ERROR_CODES["RATE_LIMIT_EXCEEDED"],
             error_message="RATE_LIMIT_EXCEEDED",
+            payload=payload,
         )
         response.data = exc.get_error_dict()
         response.status_code = 429

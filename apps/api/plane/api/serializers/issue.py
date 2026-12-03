@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # See the LICENSE file for details.
 
+# Python imports
+import re
+
 # Django imports
 from django.utils import timezone
 from lxml import html
@@ -318,6 +321,9 @@ class IssueSerializer(BaseSerializer):
                 data["labels"] = [
                     str(label) for label in IssueLabel.objects.filter(issue=instance).values_list("label_id", flat=True)
                 ]
+        comment_count = getattr(instance, "comment_count", None)
+        if comment_count is not None:
+            data["comment_count"] = comment_count
 
         return data
 
@@ -537,6 +543,61 @@ class IssueCommentCreateSerializer(CommentThreadValidationMixin, BaseSerializer)
         ]
 
 
+MENTION_ENTITY_RE = re.compile(
+    r'<mention-component\b[^>]*\bentity_identifier=["\']([0-9a-fA-F-]{36})["\']',
+    re.IGNORECASE,
+)
+
+
+def extract_mention_ids(comment_html):
+    if not isinstance(comment_html, str) or "mention-component" not in comment_html:
+        return []
+    return list(dict.fromkeys(match.lower() for match in MENTION_ENTITY_RE.findall(comment_html)))
+
+
+def load_comment_mentions_map(comments):
+    """Fetch mentioned users in a single batch query for all comments on a page."""
+    mention_ids = {mid for comment in comments for mid in extract_mention_ids(getattr(comment, "comment_html", ""))}
+    if not mention_ids:
+        return {}
+    users = User.objects.filter(pk__in=mention_ids).values("id", "display_name", "first_name", "last_name", "email")
+    return {
+        str(user["id"]): {
+            "id": str(user["id"]),
+            "display_name": user["display_name"],
+            "first_name": user["first_name"],
+            "last_name": user["last_name"],
+            "email": user["email"],
+        }
+        for user in users
+    }
+
+
+def _comment_attachment_details(instance):
+    prefetched = getattr(instance, "_prefetched_objects_cache", {}).get("assets")
+    if prefetched is None:
+        assets = instance.assets.filter(
+            entity_type=FileAsset.EntityTypeContext.COMMENT_ATTACHMENT,
+            is_uploaded=True,
+        )
+    else:
+        assets = [
+            asset
+            for asset in prefetched
+            if asset.entity_type == FileAsset.EntityTypeContext.COMMENT_ATTACHMENT and asset.is_uploaded
+        ]
+    return [
+        {
+            "id": str(asset.id),
+            "name": (asset.attributes or {}).get("name"),
+            "type": (asset.attributes or {}).get("type"),
+            "size": asset.size,
+            "asset_url": asset.asset_url,
+        }
+        for asset in assets
+    ]
+
+
 class IssueCommentSerializer(BaseSerializer):
     """
     Full serializer for work item comments with membership context.
@@ -570,6 +631,36 @@ class IssueCommentSerializer(BaseSerializer):
 
         except Exception:
             raise serializers.ValidationError("Invalid HTML passed")
+        return data
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if "mentions" in self.expand or self.context.get("include_mentions"):
+            mentions_map = self.context.get("mentions_map") or {}
+            mention_ids = extract_mention_ids(instance.comment_html)
+            data["mentions"] = {mid: mentions_map[mid] for mid in mention_ids if mid in mentions_map}
+        if "attachments" in self.expand or self.context.get("include_attachments"):
+            data["attachment_details"] = _comment_attachment_details(instance)
+        return data
+
+
+class WorkspaceIssueCommentSerializer(IssueCommentSerializer):
+    """Comment serializer for cross-issue / workspace-wide listing with author and work item context."""
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["actor_detail"] = UserLiteSerializer(instance.actor).data if instance.actor_id else None
+        if instance.issue_id and instance.project_id:
+            data["issue_detail"] = {
+                "id": str(instance.issue_id),
+                "name": instance.issue.name,
+                "sequence_id": instance.issue.sequence_id,
+                "project_id": str(instance.project_id),
+                "project_identifier": instance.project.identifier,
+                "key": f"{instance.project.identifier}-{instance.issue.sequence_id}",
+            }
+        else:
+            data["issue_detail"] = None
         return data
 
 
