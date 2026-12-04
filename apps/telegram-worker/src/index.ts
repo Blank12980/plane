@@ -597,17 +597,11 @@ async function tracker(request: Request, env: Env): Promise<Response> {
   return state === "sent" ? reply(200, { status: "sent" }) : reply(422, { status: "dead" });
 }
 
-async function trackerVerify(request: Request, env: Env): Promise<Response> {
-  const raw = await bytes(request, 16 * 1024);
-  await verifyTracker(request, raw, env);
-  if (raw.byteLength > 0) {
-    objectFrom(raw);
-  }
+async function fetchBotAndWebhookInfo(env: Env): Promise<{ bot: Dict; webhook: Dict }> {
   const [meResp, whResp] = await Promise.all([callTelegramApi(env, "getMe"), callTelegramApi(env, "getWebhookInfo")]);
   const me = record(meResp.result) ?? {};
   const wh = record(whResp.result) ?? {};
-  return reply(200, {
-    ok: true,
+  return {
     bot: {
       id: typeof me.id === "number" ? me.id : null,
       username: typeof me.username === "string" ? me.username : "",
@@ -619,7 +613,48 @@ async function trackerVerify(request: Request, env: Env): Promise<Response> {
       pending_update_count: typeof wh.pending_update_count === "number" ? wh.pending_update_count : 0,
       last_error_message: typeof wh.last_error_message === "string" ? wh.last_error_message : "",
     },
+  };
+}
+
+async function trackerVerify(request: Request, env: Env): Promise<Response> {
+  const raw = await bytes(request, 16 * 1024);
+  await verifyTracker(request, raw, env);
+  if (raw.byteLength > 0) {
+    objectFrom(raw);
+  }
+  const info = await fetchBotAndWebhookInfo(env);
+  return reply(200, { ok: true, ...info });
+}
+
+const BOT_COMMANDS = [
+  { command: "start", description: "Привязать аккаунт Gizmo" },
+  { command: "tasks", description: "Мои назначенные задачи" },
+  { command: "issue", description: "Карточка задачи (например /issue WEB-123)" },
+  { command: "status", description: "Статус привязки и уведомлений" },
+  { command: "pause", description: "Приостановить уведомления" },
+  { command: "resume", description: "Возобновить уведомления" },
+  { command: "unlink", description: "Отключить Telegram" },
+  { command: "help", description: "Справка по командам" },
+];
+
+async function trackerRegisterWebhook(request: Request, env: Env): Promise<Response> {
+  const raw = await bytes(request, 16 * 1024);
+  await verifyTracker(request, raw, env);
+  if (raw.byteLength > 0) {
+    objectFrom(raw);
+  }
+  if (!env.TELEGRAM_WEBHOOK_SECRET) throw new HttpError(503);
+  const webhookUrl = new URL("/webhooks/telegram", request.url).toString();
+  await callTelegramApi(env, "setWebhook", {
+    url: webhookUrl,
+    secret_token: env.TELEGRAM_WEBHOOK_SECRET,
+    allowed_updates: ["message"],
+    max_connections: 10,
+    drop_pending_updates: false,
   });
+  await callTelegramApi(env, "setMyCommands", { commands: BOT_COMMANDS });
+  const info = await fetchBotAndWebhookInfo(env);
+  return reply(200, { ok: true, ...info });
 }
 
 export default {
@@ -628,7 +663,12 @@ export default {
     if (path === "/health") {
       return request.method === "GET" ? reply(200, { ok: true }) : reply(405, { error: "method" });
     }
-    if (path !== "/webhooks/telegram" && path !== "/webhooks/tracker" && path !== "/webhooks/tracker/verify") {
+    if (
+      path !== "/webhooks/telegram" &&
+      path !== "/webhooks/tracker" &&
+      path !== "/webhooks/tracker/verify" &&
+      path !== "/webhooks/tracker/register-webhook"
+    ) {
       return reply(404, { error: "not_found" });
     }
     if (request.method !== "POST") return reply(405, { error: "method" });
@@ -638,7 +678,8 @@ export default {
     try {
       if (path === "/webhooks/telegram") return await telegram(request, env);
       if (path === "/webhooks/tracker") return await tracker(request, env);
-      return await trackerVerify(request, env);
+      if (path === "/webhooks/tracker/verify") return await trackerVerify(request, env);
+      return await trackerRegisterWebhook(request, env);
     } catch (err) {
       // Не логируем Error.message, URL upstream, body, токены и link-коды.
       const status = err instanceof HttpError ? err.status : 503;

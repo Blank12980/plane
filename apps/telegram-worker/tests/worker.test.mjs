@@ -496,3 +496,66 @@ test("scheduled cleanup deletes receipts older than 14 days", async () => {
   assert.equal(env.DB.rows.has("evt:old"), false);
   assert.equal(env.DB.rows.has("evt:fresh"), true);
 });
+
+test("tracker register-webhook calls setWebhook, setMyCommands, getMe, and getWebhookInfo", async () => {
+  const env = makeEnv();
+  const tgCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const target = String(url);
+    const body = JSON.parse(init.body);
+    tgCalls.push({ target, body });
+    if (target.endsWith("/setWebhook") || target.endsWith("/setMyCommands")) {
+      return Response.json({ ok: true, result: true });
+    }
+    if (target.endsWith("/getMe")) {
+      return Response.json({
+        ok: true,
+        result: { id: 99, username: "gizmo_cf_bot", first_name: "Gizmo", can_join_groups: false },
+      });
+    }
+    if (target.endsWith("/getWebhookInfo")) {
+      return Response.json({
+        ok: true,
+        result: {
+          url: "https://worker.test/webhooks/telegram",
+          pending_update_count: 0,
+          last_error_message: "",
+        },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${target}`);
+  };
+  try {
+    const body = new TextEncoder().encode("{}");
+    const sig = signTrackerBody(env.TRACKER_HMAC_SECRET, body);
+    const resp = await worker.fetch(
+      new Request("https://worker.test/webhooks/tracker/register-webhook", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Gizmo-Timestamp": sig.ts,
+          "X-Gizmo-Signature": sig.sig,
+        },
+        body,
+      }),
+      env
+    );
+    assert.equal(resp.status, 200);
+    const json = await resp.json();
+    assert.equal(json.ok, true);
+    assert.equal(json.bot.username, "gizmo_cf_bot");
+    assert.equal(json.webhook.url, "https://worker.test/webhooks/telegram");
+
+    const setWh = tgCalls.find((c) => c.target.endsWith("/setWebhook"));
+    assert.ok(setWh);
+    assert.equal(setWh.body.url, "https://worker.test/webhooks/telegram");
+    assert.equal(setWh.body.secret_token, env.TELEGRAM_WEBHOOK_SECRET);
+
+    const setCmd = tgCalls.find((c) => c.target.endsWith("/setMyCommands"));
+    assert.ok(setCmd);
+    assert.ok(setCmd.body.commands.some((c) => c.command === "tasks"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

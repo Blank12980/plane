@@ -52,11 +52,13 @@ from plane.license.api.views.notifications import (
     EmailNotificationSettingsSerializer,
     apply_telegram_settings_update,
     email_notifications_admin_payload,
+    register_telegram_webhook_via_worker,
     telegram_admin_payload,
     verify_telegram_bot_connection,
 )
 from plane.license.models import (
     INSTANCE_SUPER_ADMIN_ROLE,
+    TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER,
     TELEGRAM_DELIVERY_MODE_WEBHOOK,
     EmailNotificationSettings,
     Instance,
@@ -483,6 +485,12 @@ class InstanceTelegramWebhookV1Endpoint(SuperAdminBaseAPIView):
     @invalidate_cache(path="/api/instances/", user=False)
     def post(self, request):
         row = TelegramSettings.load()
+        if row.delivery_mode == TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER:
+            payload, error = register_telegram_webhook_via_worker(row, request.user)
+            if error:
+                return _no_store({"error": error}, status.HTTP_400_BAD_REQUEST)
+            return _no_store(payload)
+
         client = get_bot_client()
         if client is None:
             return _no_store({"error": "Configure a Telegram bot token first."}, status.HTTP_400_BAD_REQUEST)

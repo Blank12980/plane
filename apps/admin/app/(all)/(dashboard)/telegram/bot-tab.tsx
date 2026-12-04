@@ -149,6 +149,7 @@ export function TelegramBotTab() {
         tracker_api_key: res.tracker_api_key,
         tracker_hmac_secret: res.tracker_hmac_secret,
       });
+      setBotUsernameInput(res.overview.settings.bot_username || "");
       await mutate(res.overview, false);
       setToast({
         type: TOAST_TYPE.SUCCESS,
@@ -547,6 +548,16 @@ export function TelegramBotTab() {
           >
             {isWorkerMode ? "Проверить Worker и бота" : "Проверить бота"}
           </Button>
+          {isWorkerMode && (
+            <Button
+              variant="secondary"
+              size="base"
+              disabled={isBusy || !settings.worker_url || !settings.has_worker_hmac_secret}
+              onClick={() => void registerWebhook()}
+            >
+              Зарегистрировать Webhook через Worker
+            </Button>
+          )}
         </div>
 
         {verifyResult && (

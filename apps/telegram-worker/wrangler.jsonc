@@ -6,14 +6,14 @@
   "workers_dev": true,
   "preview_urls": false,
   "vars": {
-    "TRACKER_BASE_URL": "https://tracker.example.com",
+    "TRACKER_BASE_URL": "https://plane.gizmostudio.ru",
     "TRACKER_ACTION_PATH": "/api/integrations/telegram/worker/action/"
   },
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "gizmo-bot-receipts",
-      "database_id": "REPLACE_WITH_D1_UUID"
+      "database_id": "300722b7-611d-4610-80c5-7d4f00854d80"
     }
   ],
   "triggers": {
@@ -21,6 +21,15 @@
   },
   "observability": {
     "enabled": true,
-    "head_sampling_rate": 0.1
+    "head_sampling_rate": 0.1,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true,
+      "head_sampling_rate": 0.1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
   }
 }

@@ -58,6 +58,7 @@ from plane.notifications.telegram_service import (
     get_decrypted_proxy_url,
     get_decrypted_worker_hmac_secret,
     get_telegram_policy,
+    get_worker_client,
     invalidate_telegram_policy,
     unlink_user_telegram,
     validate_webhook_url,
@@ -481,6 +482,39 @@ class TelegramVerifyEndpoint(BaseAPIView):
         return Response(result, status=status.HTTP_200_OK)
 
 
+def register_telegram_webhook_via_worker(row: TelegramSettings, user) -> tuple[dict, str | None]:
+    """Register Telegram webhook and bot commands through the configured Cloudflare Worker."""
+    worker_client = get_worker_client(row)
+    if worker_client is None:
+        return {}, "Сначала укажите Worker URL и TRACKER_HMAC_SECRET."
+    try:
+        res = worker_client.register_webhook()
+    except TelegramAPIError as exc:
+        return {}, exc.description
+
+    bot = res.get("bot") if isinstance(res.get("bot"), dict) else {}
+    wh = res.get("webhook") if isinstance(res.get("webhook"), dict) else {}
+    if bot.get("username"):
+        row.bot_username = str(bot["username"]).lstrip("@")[:128]
+    if bot.get("first_name"):
+        row.bot_display_name = str(bot["first_name"])[:255]
+    row.webhook_url = str(wh.get("url") or f"{row.worker_url.rstrip('/')}/webhooks/telegram")[:500]
+    row.webhook_registered_at = timezone.now()
+    row.updated_by = user
+    row.save(
+        update_fields=[
+            "bot_username",
+            "bot_display_name",
+            "webhook_url",
+            "webhook_registered_at",
+            "updated_by",
+            "updated_at",
+        ]
+    )
+    invalidate_telegram_policy()
+    return telegram_admin_payload(), None
+
+
 class TelegramWebhookManageEndpoint(BaseAPIView):
     """Register or remove the Telegram webhook using an auto-generated encrypted secret token."""
 
@@ -489,6 +523,12 @@ class TelegramWebhookManageEndpoint(BaseAPIView):
     @invalidate_cache(path="/api/instances/", user=False)
     def post(self, request):
         row = TelegramSettings.load()
+        if row.delivery_mode == TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER:
+            payload, error = register_telegram_webhook_via_worker(row, request.user)
+            if error:
+                return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(payload, status=status.HTTP_200_OK)
+
         client = get_bot_client()
         if client is None:
             return Response({"error": "Сначала сохраните токен бота Telegram."}, status=status.HTTP_400_BAD_REQUEST)

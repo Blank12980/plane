@@ -262,14 +262,14 @@ class CloudflareWorkerClient:
             raise TelegramAPIError("Cloudflare Worker /health did not return ok=true.", status_code=502)
         return data
 
-    def verify_bot(self) -> dict:
+    def _signed_post_json(self, path: str, label: str) -> dict:
         raw_body = b"{}"
         ts, sig = sign_worker_request(self._hmac_secret, raw_body)
         try:
             with requests.Session() as session:
                 session.trust_env = False
                 response = session.post(
-                    f"{self._base_url}/webhooks/tracker/verify",
+                    f"{self._base_url}{path}",
                     data=raw_body,
                     headers={
                         "Content-Type": "application/json",
@@ -280,27 +280,33 @@ class CloudflareWorkerClient:
                     allow_redirects=False,
                 )
         except requests.Timeout as exc:
-            raise TelegramAPIError("Cloudflare Worker /webhooks/tracker/verify timed out.", status_code=504) from exc
+            raise TelegramAPIError(f"Cloudflare Worker {path} timed out.", status_code=504) from exc
         except requests.RequestException as exc:
             raise TelegramAPIError(
-                f"Cloudflare Worker verify network error: {type(exc).__name__}",
+                f"Cloudflare Worker {label} network error: {type(exc).__name__}",
                 status_code=502,
             ) from exc
 
         if not self._is_json_response(response):
             raise TelegramAPIError(
-                f"Unexpected non-JSON response from Worker verify (HTTP {response.status_code}).",
+                f"Unexpected non-JSON response from Worker {label} (HTTP {response.status_code}).",
                 status_code=response.status_code,
             )
         try:
             data = response.json()
         except ValueError as exc:
-            raise TelegramAPIError("Invalid JSON from Worker verify.", status_code=502) from exc
+            raise TelegramAPIError(f"Invalid JSON from Worker {label}.", status_code=502) from exc
 
         if response.status_code != 200 or not isinstance(data, dict) or data.get("ok") is not True:
             err = data.get("error") if isinstance(data, dict) else None
             raise TelegramAPIError(
-                f"Worker verify failed (HTTP {response.status_code}" + (f": {err})" if err else ")"),
+                f"Worker {label} failed (HTTP {response.status_code}" + (f": {err})" if err else ")"),
                 status_code=response.status_code,
             )
         return data
+
+    def verify_bot(self) -> dict:
+        return self._signed_post_json("/webhooks/tracker/verify", "verify")
+
+    def register_webhook(self) -> dict:
+        return self._signed_post_json("/webhooks/tracker/register-webhook", "register-webhook")
