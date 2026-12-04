@@ -33,6 +33,7 @@ from plane.license.api.views import (
     TelegramSettingsEndpoint,
     TelegramVerifyEndpoint,
     TelegramWebhookManageEndpoint,
+    TelegramWorkerSecretsEndpoint,
     AIAPIKeysEndpoint,
     AIMediaAssetEndpoint,
     AIModelBenchmarkEndpoint,
@@ -141,6 +142,11 @@ urlpatterns = [
     path("telegram/", TelegramSettingsEndpoint.as_view(), name="instance-telegram"),
     path("telegram/verify/", TelegramVerifyEndpoint.as_view(), name="instance-telegram-verify"),
     path("telegram/webhook/", TelegramWebhookManageEndpoint.as_view(), name="instance-telegram-webhook"),
+    path(
+        "telegram/worker-secrets/",
+        TelegramWorkerSecretsEndpoint.as_view(),
+        name="instance-telegram-worker-secrets",
+    ),
     path("telegram/links/", TelegramLinksEndpoint.as_view(), name="instance-telegram-links"),
     path(
         "telegram/links/<uuid:pk>/",

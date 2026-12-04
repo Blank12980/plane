@@ -25,6 +25,10 @@
         reverse_proxy localhost:3004
     }
 
+	handle /internal/bot/* {
+        reverse_proxy localhost:3004
+    }
+
 	handle /auth/* {
         reverse_proxy localhost:3004
     }

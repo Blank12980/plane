@@ -30,7 +30,14 @@ from plane.notifications.telegram_client import (
     redact_telegram_secrets,
     validate_proxy_url,
 )
+from plane.notifications.cloudflare_worker_client import (
+    CloudflareWorkerClient,
+    mask_secret_hint,
+    sign_worker_request,
+    validate_worker_url,
+)
 from plane.notifications.telegram_service import (
+    build_worker_notification_payload,
     format_issue_telegram_message,
     validate_webhook_url,
 )
@@ -318,3 +325,150 @@ def test_telegram_bot_client_uses_isolated_per_client_proxy():
             TelegramBotClient(token, proxy_url="socks5://127.0.0.1:1080").get_me()
     assert socks_exc.value.status_code == 500
     assert "PySocks" in socks_exc.value.description
+
+
+@pytest.mark.unit
+def test_cloudflare_worker_url_validation_signing_and_redaction():
+    assert validate_worker_url("https://gizmo-bot.example.workers.dev/") == "https://gizmo-bot.example.workers.dev"
+    for bad_url in (
+        "",
+        "http://gizmo-bot.example.workers.dev",
+        "https://user:pass@gizmo-bot.example.workers.dev",
+        "https://gizmo-bot.example.workers.dev/path",
+        "https://gizmo-bot.example.workers.dev?a=1",
+        "https://localhost",
+        "https://127.0.0.1",
+        "https://10.0.0.5",
+        "https://169.254.169.254",
+        "https://metadata.google.internal",
+    ):
+        with pytest.raises(ValueError):
+            validate_worker_url(bad_url)
+
+    assert mask_secret_hint("abcdef1234567890") == "••••••7890"
+    assert mask_secret_hint("short") == "••••••••"
+
+    ts, sig = sign_worker_request("my-hmac-secret", b'{"a":1}', timestamp=1796371200)
+    assert ts == "1796371200"
+    assert sig.startswith("v1=") and len(sig) == 67
+
+    headers = _sanitize_headers(
+        {
+            "Content-Type": "application/json",
+            "X-Gizmo-Signature": "v1=" + ("a" * 64),
+            "X-Telegram-Bot-Api-Secret-Token": "secret-token",
+        }
+    )
+    assert "aaaa" not in headers
+    assert "secret-token" not in headers
+
+
+@pytest.mark.unit
+def test_cloudflare_worker_client_response_mapping():
+    client = CloudflareWorkerClient("https://worker.example.workers.dev", "super-hmac-secret")
+
+    def _run_with_response(resp_or_exc):
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.__exit__.return_value = False
+        if isinstance(resp_or_exc, Exception):
+            mock_session.post.side_effect = resp_or_exc
+        else:
+            mock_session.post.return_value = resp_or_exc
+        with patch("plane.notifications.cloudflare_worker_client.requests.Session", return_value=mock_session):
+            res = client.send_event(
+                delivery_id=str(uuid.uuid4()),
+                event_type="issue.assigned",
+                chat_id=123456,
+                issue_key="WEB-1",
+                title="Test",
+                status="Open",
+            )
+            assert mock_session.trust_env is False
+            assert mock_session.post.call_args.kwargs["allow_redirects"] is False
+            return res
+
+    ok_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+    ok_resp.json.return_value = {"status": "sent"}
+    assert _run_with_response(ok_resp).outcome == "sent"
+
+    html_200 = MagicMock(status_code=200, headers={"Content-Type": "text/html"})
+    assert _run_with_response(html_200).outcome == "retry"
+
+    unauth = MagicMock(status_code=401, headers={"Content-Type": "application/json"})
+    unauth.json.return_value = {"error": "request_failed"}
+    assert _run_with_response(unauth).outcome == "auth_error"
+
+    dead_422 = MagicMock(status_code=422, headers={"Content-Type": "application/json"})
+    dead_422.json.return_value = {"status": "dead"}
+    assert _run_with_response(dead_422).outcome == "dead"
+
+    rate_429 = MagicMock(status_code=429, headers={"Content-Type": "application/json", "Retry-After": "42"})
+    rate_429.json.return_value = {"error": "rate_limited"}
+    res_429 = _run_with_response(rate_429)
+    assert res_429.outcome == "retry"
+    assert res_429.retry_after == 42
+
+    assert _run_with_response(requests.Timeout("timed out")).outcome == "retry"
+
+
+@pytest.mark.unit
+def test_build_worker_notification_payload_respects_privacy():
+    base_entry = {
+        "event_type": "comment",
+        "actor_name": "Alice",
+        "issue": {
+            "id": str(uuid.uuid4()),
+            "name": "Fix bug",
+            "identifier": "WEB",
+            "project_id": str(uuid.uuid4()),
+            "workspace_id": None,
+            "workspace_slug": "ws",
+            "sequence_id": 42,
+            "state_name": "In Progress",
+        },
+        "issue_activity": {
+            "field": "comment",
+            "issue_comment": "Секретный текст комментария",
+            "new_value": "<p>Секретный текст комментария</p>",
+            "old_value": "",
+        },
+    }
+    without_body = build_worker_notification_payload(
+        entries=[base_entry],
+        entity_name="issue",
+        base_url="https://tracker.example.com",
+        include_comment_body=False,
+        include_link=True,
+    )
+    assert without_body["event_type"] == "issue.commented"
+    assert without_body["issue_key"] == "WEB-42"
+    assert "Секретный текст" not in (without_body["details"] or "")
+
+    with_body = build_worker_notification_payload(
+        entries=[base_entry],
+        entity_name="issue",
+        base_url="https://tracker.example.com",
+        include_comment_body=True,
+        include_link=False,
+    )
+    assert "Секретный текст" in (with_body["details"] or "")
+    assert with_body["issue_url"] is None
+
+    non_https = build_worker_notification_payload(
+        entries=[base_entry],
+        entity_name="issue",
+        base_url="http://localhost:3000",
+        include_comment_body=True,
+        include_link=True,
+    )
+    assert non_https["issue_url"] is None
+
+    tb = build_worker_notification_payload(
+        entries=[{"title": "Лимит", "project_name": "Core", "time_budget": {"limit_minutes": 120, "total_minutes": 150, "month": "2026-12"}}],
+        entity_name="project_time_budget",
+        base_url="https://tracker.example.com",
+        include_link=False,
+    )
+    assert tb["event_type"] == "time_budget.alert"
+    assert tb["issue_key"] is None

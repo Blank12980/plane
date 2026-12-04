@@ -20,7 +20,12 @@ from rest_framework.views import APIView
 # Module imports
 from plane.app.views import BaseAPIView
 from plane.db.models import Project, ProjectMember, Workspace, WorkspaceMember
+from plane.notifications.bot_actions import (
+    execute_worker_bot_action,
+    verify_worker_api_key,
+)
 from plane.notifications.telegram_service import (
+    _check_redis_rate_limit,
     check_webhook_ip_rate_limit,
     create_link_token,
     get_telegram_policy,
@@ -33,6 +38,7 @@ from plane.notifications.telegram_service import (
 from plane.utils.ip_address import get_client_ip
 
 MAX_TELEGRAM_WEBHOOK_BYTES = 262144  # 256 KB
+MAX_WORKER_ACTION_BYTES = 16384  # 16 KB
 
 
 class UserNotificationScopesEndpoint(BaseAPIView):
@@ -160,3 +166,48 @@ class TelegramWebhookEndpoint(APIView):
 
         handle_telegram_update(update)
         return Response({"ok": True}, status=status.HTTP_200_OK)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class TelegramWorkerActionEndpoint(APIView):
+    """Internal bot action endpoint called by the Cloudflare Worker with Bearer auth."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        if not _check_redis_rate_limit("notif:tg:worker:global", limit=600, window_seconds=60):
+            resp = Response({"error": "rate_limited"}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+            resp["Cache-Control"] = "no-store"
+            return resp
+
+        if not verify_worker_api_key(request.headers.get("Authorization")):
+            resp = Response({"error": "unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
+            resp["Cache-Control"] = "no-store"
+            return resp
+
+        raw_body = request.body or b""
+        if len(raw_body) > MAX_WORKER_ACTION_BYTES:
+            resp = Response({"error": "payload_too_large"}, status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+            resp["Cache-Control"] = "no-store"
+            return resp
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else None
+        except (ValueError, UnicodeDecodeError):
+            resp = Response({"error": "invalid_json"}, status=status.HTTP_400_BAD_REQUEST)
+            resp["Cache-Control"] = "no-store"
+            return resp
+
+        if not isinstance(payload, dict):
+            resp = Response({"error": "invalid_payload"}, status=status.HTTP_400_BAD_REQUEST)
+            resp["Cache-Control"] = "no-store"
+            return resp
+
+        result, http_status = execute_worker_bot_action(
+            payload,
+            request.headers.get("Idempotency-Key"),
+        )
+        resp = Response(result, status=http_status)
+        resp["Cache-Control"] = "no-store"
+        return resp

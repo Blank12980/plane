@@ -750,9 +750,10 @@ class IssueCommentSerializer(CommentThreadValidationMixin, BaseSerializer):
 
     def validate_comment_html(self, value):
         if value:
-            from plane.utils.content_validator import validate_html_content
-
-            return validate_html_content(value)
+            is_valid, error_msg, sanitized_html = validate_html_content(value)
+            if not is_valid:
+                raise serializers.ValidationError(error_msg or "HTML content is not valid")
+            return sanitized_html if sanitized_html is not None else value
         return value
 
     class Meta:

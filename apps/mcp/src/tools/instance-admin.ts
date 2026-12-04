@@ -145,7 +145,14 @@ export const instanceAdminTools = [
           "Write-only HTTPS/HTTP/SOCKS5 proxy URL used exclusively for Telegram Bot API (https://, http://, socks5://, socks5h://); encrypted at rest"
         ),
       clear_proxy_url: z.boolean().optional(),
-      delivery_mode: z.enum(["webhook", "polling"]).optional(),
+      delivery_mode: z.enum(["webhook", "polling", "cloudflare_worker"]).optional(),
+      worker_url: z.string().max(500).optional().describe("Cloudflare Worker HTTPS origin URL"),
+      worker_api_key: z.string().max(256).optional().describe("Write-only Bearer key for Worker -> Gizmo"),
+      clear_worker_api_key: z.boolean().optional(),
+      worker_hmac_secret: z.string().max(256).optional().describe("Write-only HMAC-SHA256 secret for Gizmo -> Worker"),
+      clear_worker_hmac_secret: z.boolean().optional(),
+      bot_username: z.string().max(128).optional(),
+      bot_display_name: z.string().max(255).optional(),
       default_user_enabled: z
         .boolean()
         .optional()
@@ -165,6 +172,13 @@ export const instanceAdminTools = [
         "proxy_url",
         "clear_proxy_url",
         "delivery_mode",
+        "worker_url",
+        "worker_api_key",
+        "clear_worker_api_key",
+        "worker_hmac_secret",
+        "clear_worker_hmac_secret",
+        "bot_username",
+        "bot_display_name",
         "default_user_enabled",
         "allow_user_linking",
         "allow_immediate_delivery",

@@ -12,6 +12,7 @@ import type {
   TTelegramAdminOverview,
   TTelegramAdminUpdate,
   TTelegramVerifyResult,
+  TTelegramWorkerSecretsResult,
   TUserNotificationPreferences,
   TUserNotificationPreferencesUpdate,
   TUserNotificationScopes,
@@ -67,7 +68,15 @@ export class NotificationsService extends APIService {
   }
 
   async adminVerifyTelegram(
-    params?: string | { bot_token?: string; proxy_url?: string; clear_proxy_url?: boolean }
+    params?:
+      | string
+      | {
+          bot_token?: string;
+          proxy_url?: string;
+          clear_proxy_url?: boolean;
+          worker_url?: string;
+          worker_hmac_secret?: string;
+        }
   ): Promise<TTelegramVerifyResult> {
     const body: Record<string, unknown> = {};
     if (typeof params === "string") {
@@ -76,8 +85,18 @@ export class NotificationsService extends APIService {
       if (params.bot_token) body.bot_token = params.bot_token;
       if (params.proxy_url) body.proxy_url = params.proxy_url;
       if (params.clear_proxy_url) body.clear_proxy_url = true;
+      if (params.worker_url) body.worker_url = params.worker_url;
+      if (params.worker_hmac_secret) body.worker_hmac_secret = params.worker_hmac_secret;
     }
     return this.post("/api/instances/telegram/verify/", body)
+      .then((response) => response.data)
+      .catch((error) => {
+        throw error?.response?.data;
+      });
+  }
+
+  async adminGenerateTelegramWorkerSecrets(): Promise<TTelegramWorkerSecretsResult> {
+    return this.post("/api/instances/telegram/worker-secrets/", {})
       .then((response) => response.data)
       .catch((error) => {
         throw error?.response?.data;

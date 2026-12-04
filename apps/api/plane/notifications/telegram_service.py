@@ -26,12 +26,17 @@ from django.db import transaction
 from django.utils import timezone
 
 # Module imports
-from plane.db.models import TelegramLinkToken, User, UserTelegramLink
+from plane.db.models import TelegramLinkToken, TelegramNotificationLog, User, UserTelegramLink
 from plane.license.models import (
+    TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER,
     TELEGRAM_DELIVERY_MODE_WEBHOOK,
     TelegramSettings,
 )
 from plane.license.utils.encryption import decrypt_data, encrypt_data
+from plane.notifications.cloudflare_worker_client import (
+    CloudflareWorkerClient,
+    mask_secret_hint,
+)
 from plane.notifications.email_service import resolve_base_url
 from plane.notifications.preferences import (
     get_or_create_preference,
@@ -52,6 +57,7 @@ logger = logging.getLogger("plane.worker")
 TELEGRAM_POLICY_CACHE_KEY = "notifications:telegram:policy:v1"
 TELEGRAM_POLICY_CACHE_SECONDS = 10
 TELEGRAM_WEBHOOK_PATH = "/api/integrations/telegram/webhook/"
+TELEGRAM_WORKER_ACTION_PATH = "/api/integrations/telegram/worker/action/"
 LINK_TOKEN_TTL_MINUTES = 10
 WEBHOOK_SECRET_PATTERN = re.compile(r"^[A-Za-z0-9_-]{16,256}$")
 BOT_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_]{3,64}$")
@@ -84,6 +90,18 @@ def generate_webhook_secret() -> str:
     return secrets.token_urlsafe(32)
 
 
+def generate_worker_secret_hex() -> str:
+    """Generate a 256-bit (64 lowercase hex chars) shared secret for Worker auth/HMAC."""
+    return secrets.token_hex(32)
+
+
+def compute_worker_action_url() -> str:
+    base = resolve_base_url()
+    if not base:
+        return ""
+    return f"{base}{TELEGRAM_WORKER_ACTION_PATH}"
+
+
 def get_telegram_policy() -> dict:
     """Cached non-secret summary of instance-wide Telegram configuration."""
     try:
@@ -96,8 +114,17 @@ def get_telegram_policy() -> dict:
     row = TelegramSettings.load()
     token = decrypt_data(row.bot_token_encrypted) if row.bot_token_encrypted else ""
     proxy_url = decrypt_data(row.proxy_url_encrypted) if row.proxy_url_encrypted else ""
+    worker_api_key = decrypt_data(row.worker_api_key_encrypted) if row.worker_api_key_encrypted else ""
+    worker_hmac_secret = decrypt_data(row.worker_hmac_secret_encrypted) if row.worker_hmac_secret_encrypted else ""
     has_token = bool(token)
     has_proxy = bool(proxy_url)
+    has_worker_api_key = bool(worker_api_key)
+    has_worker_hmac_secret = bool(worker_hmac_secret)
+    if row.delivery_mode == TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER:
+        is_active = bool(row.enabled and row.worker_url and has_worker_api_key and has_worker_hmac_secret)
+    else:
+        is_active = bool(row.enabled and has_token)
+
     policy = {
         "enabled": bool(row.enabled),
         "has_bot_token": has_token,
@@ -107,6 +134,12 @@ def get_telegram_policy() -> dict:
         "bot_username": row.bot_username or "",
         "bot_display_name": row.bot_display_name or "",
         "delivery_mode": row.delivery_mode,
+        "worker_url": row.worker_url or "",
+        "has_worker_api_key": has_worker_api_key,
+        "worker_api_key_masked": mask_secret_hint(worker_api_key) if has_worker_api_key else "",
+        "has_worker_hmac_secret": has_worker_hmac_secret,
+        "worker_hmac_secret_masked": mask_secret_hint(worker_hmac_secret) if has_worker_hmac_secret else "",
+        "worker_action_url": compute_worker_action_url(),
         "webhook_url": row.webhook_url or "",
         "webhook_registered_at": row.webhook_registered_at.isoformat() if row.webhook_registered_at else None,
         "has_webhook_secret": bool(row.webhook_secret_encrypted),
@@ -115,7 +148,7 @@ def get_telegram_policy() -> dict:
         "allow_immediate_delivery": bool(row.allow_immediate_delivery),
         "include_comment_body_allowed": bool(row.include_comment_body_allowed),
         "rate_limit_per_user_per_minute": int(row.rate_limit_per_user_per_minute),
-        "active": bool(row.enabled and has_token),
+        "active": is_active,
     }
     try:
         cache.set(TELEGRAM_POLICY_CACHE_KEY, policy, TELEGRAM_POLICY_CACHE_SECONDS)
@@ -145,6 +178,36 @@ def get_decrypted_proxy_url(row: TelegramSettings | None = None) -> str:
     if not target.proxy_url_encrypted:
         return ""
     return decrypt_data(target.proxy_url_encrypted) or ""
+
+
+def get_decrypted_worker_api_key(row: TelegramSettings | None = None) -> str:
+    """Read and decrypt Worker Bearer API key directly from DB (never stored in Redis cache)."""
+    target = row or TelegramSettings.load()
+    if not target.worker_api_key_encrypted:
+        return ""
+    return decrypt_data(target.worker_api_key_encrypted) or ""
+
+
+def get_decrypted_worker_hmac_secret(row: TelegramSettings | None = None) -> str:
+    """Read and decrypt Worker HMAC secret directly from DB (never stored in Redis cache)."""
+    target = row or TelegramSettings.load()
+    if not target.worker_hmac_secret_encrypted:
+        return ""
+    return decrypt_data(target.worker_hmac_secret_encrypted) or ""
+
+
+def get_worker_client(row: TelegramSettings | None = None) -> CloudflareWorkerClient | None:
+    target = row or TelegramSettings.load()
+    if not target.worker_url:
+        return None
+    hmac_secret = get_decrypted_worker_hmac_secret(target)
+    if not hmac_secret:
+        return None
+    try:
+        return CloudflareWorkerClient(target.worker_url, hmac_secret)
+    except ValueError as exc:
+        logger.warning("Failed to initialize CloudflareWorkerClient: %s", exc)
+        return None
 
 
 def get_bot_client() -> TelegramBotClient | None:
@@ -283,7 +346,7 @@ def create_link_token(user: User) -> dict:
 
     now = timezone.now()
     expires_at = now + timedelta(minutes=LINK_TOKEN_TTL_MINUTES)
-    raw_token = secrets.token_urlsafe(24)
+    raw_token = secrets.token_urlsafe(32)
     token_digest = hash_link_token(raw_token)
 
     with transaction.atomic():
@@ -397,29 +460,46 @@ def complete_link_by_token(raw_token: str, tg_user: dict, chat_id: int) -> tuple
 
 
 def unlink_user_telegram(user: User, *, notify_chat: bool = True) -> bool:
-    """Remove Telegram link for `user` and turn off `telegram_enabled`."""
+    """Remove Telegram link for `user`, cancel pending outbox entries, and turn off `telegram_enabled`."""
     link = UserTelegramLink.objects.filter(user=user).first()
     if link is None:
         return False
 
     chat_id = link.telegram_chat_id
+    now = timezone.now()
     with transaction.atomic():
         link.delete()
         pref = get_or_create_preference(user)
         if pref.telegram_enabled:
             pref.telegram_enabled = False
             pref.save(update_fields=["telegram_enabled", "updated_at"])
+        TelegramNotificationLog.objects.filter(
+            receiver=user,
+            state="pending",
+            sent_at__isnull=True,
+        ).update(state="cancelled", processed_at=now, lease_until=None)
 
     if notify_chat:
-        client = get_bot_client()
-        if client is not None:
-            try:
-                client.send_message(
+        row = TelegramSettings.load()
+        if row.delivery_mode == TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER:
+            worker_client = get_worker_client(row)
+            if worker_client is not None:
+                worker_client.send_event(
+                    delivery_id=str(uuid.uuid4()),
+                    event_type="system.unlinked",
                     chat_id=chat_id,
-                    text="🔌 Ваш аккаунт Gizmo отвязан от Telegram. Уведомления больше не будут приходить.",
+                    details="Уведомления больше не будут приходить.",
                 )
-            except TelegramAPIError:
-                pass
+        else:
+            client = get_bot_client()
+            if client is not None:
+                try:
+                    client.send_message(
+                        chat_id=chat_id,
+                        text="🔌 Ваш аккаунт Gizmo отвязан от Telegram. Уведомления больше не будут приходить.",
+                    )
+                except TelegramAPIError:
+                    pass
     return True
 
 
@@ -436,26 +516,44 @@ def send_test_telegram_message(user: User) -> dict:
     if not _check_redis_rate_limit(f"notif:tg:test:{user.id}", limit=3, window_seconds=300):
         raise PermissionError("Слишком много тестовых сообщений. Подождите несколько минут.")
 
-    client = get_bot_client()
-    if client is None:
-        raise ValueError("Бот Telegram не настроен.")
+    if policy["delivery_mode"] == TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER:
+        worker_client = get_worker_client()
+        if worker_client is None:
+            raise ValueError("Cloudflare Worker не настроен.")
+        res = worker_client.send_event(
+            delivery_id=str(uuid.uuid4()),
+            event_type="system.test",
+            chat_id=link.telegram_chat_id,
+            title=(user.display_name or user.email)[:160],
+            details="Связь с Cloudflare Worker и ботом работает корректно.",
+        )
+        if res.outcome != "sent":
+            if res.outcome == "dead":
+                link.is_active = False
+                link.last_error = res.error[:500]
+                link.save(update_fields=["is_active", "last_error", "updated_at"])
+            raise ValueError(f"Не удалось отправить сообщение через Worker: {res.error}")
+    else:
+        client = get_bot_client()
+        if client is None:
+            raise ValueError("Бот Telegram не настроен.")
 
-    base_url = resolve_base_url()
-    footer = f"\n<a href=\"{html.escape(base_url + '/settings/profile/notifications')}\">Настройки уведомлений</a>" if base_url else ""
-    text = (
-        "🔔 <b>Тестовое уведомление Gizmo</b>\n\n"
-        f"Аккаунт: <b>{html.escape(user.display_name or user.email)}</b>\n"
-        "Связь с ботом работает корректно."
-        f"{footer}"
-    )
-    try:
-        client.send_message(chat_id=link.telegram_chat_id, text=text)
-    except TelegramAPIError as exc:
-        if exc.is_blocked_or_unreachable_chat:
-            link.is_active = False
-            link.last_error = exc.description[:500]
-            link.save(update_fields=["is_active", "last_error", "updated_at"])
-        raise ValueError(f"Не удалось отправить сообщение в Telegram: {exc.description}") from exc
+        base_url = resolve_base_url()
+        footer = f"\n<a href=\"{html.escape(base_url + '/settings/profile/notifications')}\">Настройки уведомлений</a>" if base_url else ""
+        text = (
+            "🔔 <b>Тестовое уведомление Gizmo</b>\n\n"
+            f"Аккаунт: <b>{html.escape(user.display_name or user.email)}</b>\n"
+            "Связь с ботом работает корректно."
+            f"{footer}"
+        )
+        try:
+            client.send_message(chat_id=link.telegram_chat_id, text=text)
+        except TelegramAPIError as exc:
+            if exc.is_blocked_or_unreachable_chat:
+                link.is_active = False
+                link.last_error = exc.description[:500]
+                link.save(update_fields=["is_active", "last_error", "updated_at"])
+            raise ValueError(f"Не удалось отправить сообщение в Telegram: {exc.description}") from exc
 
     link.is_active = True
     link.last_error = ""
@@ -727,3 +825,119 @@ def format_time_budget_telegram_message(*, data: dict, base_url: str, include_li
         project_url = f"{base_url}/{ws_slug}/projects/{proj_id}/issues/"
         lines.append(f"\n🔗 <a href=\"{html.escape(project_url)}\">Открыть проект в Gizmo</a>")
     return "\n".join(lines)
+
+
+def build_worker_notification_payload(
+    *,
+    entries: list[dict],
+    entity_name: str,
+    base_url: str,
+    include_comment_body: bool = True,
+    include_link: bool = True,
+) -> dict:
+    """Build a minimal, privacy-respecting Cloudflare Worker `/webhooks/tracker` payload."""
+    first = entries[0] if entries else {}
+    if entity_name != "issue":
+        tb = (first or {}).get("time_budget") or {}
+        ws_slug = (first or {}).get("workspace_slug") or ""
+        proj_id = (first or {}).get("project_id") or ""
+        proj_name = (first or {}).get("project_name") or ""
+        limit_min = tb.get("limit_minutes") or 0
+        total_min = tb.get("total_minutes") or 0
+        month = tb.get("month") or ""
+        limit_h = f"{limit_min / 60:.1f}".rstrip("0").rstrip(".")
+        total_h = f"{total_min / 60:.1f}".rstrip("0").rstrip(".")
+        details = f"Проект: {proj_name}\nМесяц: {month}\nСписано: {total_h} ч. из {limit_h} ч."
+        has_https_base = isinstance(base_url, str) and base_url.startswith("https://")
+        issue_url = (
+            f"{base_url}/{ws_slug}/projects/{proj_id}/issues/"
+            if (include_link and has_https_base and ws_slug and proj_id)
+            else None
+        )
+        return {
+            "event_type": "time_budget.alert",
+            "issue_key": None,
+            "title": str((first or {}).get("title") or "Достигнут лимит бюджета времени")[:160],
+            "status": None,
+            "details": details[:1200],
+            "issue_url": issue_url[:500] if issue_url else None,
+        }
+
+    issue = first.get("issue") or {}
+    ident = str(issue.get("identifier") or "").upper()
+    seq = str(issue.get("sequence_id") or "")
+    issue_key = f"{ident}-{seq}".strip("-")[:32]
+    issue_name = str(issue.get("name") or "Задача")[:160]
+    state_name = str(issue.get("state_name") or "")[:60] or None
+    ws_id = issue.get("workspace_id")
+    ws_slug = issue.get("workspace_slug") or ""
+    proj_id = issue.get("project_id") or ""
+    issue_id = issue.get("id") or ""
+    has_https_base = isinstance(base_url, str) and base_url.startswith("https://")
+    issue_url = (
+        f"{base_url}/{ws_slug}/projects/{proj_id}/issues/{issue_id}"
+        if (include_link and has_https_base and ws_slug and proj_id and issue_id)
+        else None
+    )
+
+    last = entries[-1] if entries else {}
+    act = last.get("issue_activity") or {}
+    raw_event_type = last.get("event_type") or ""
+    field = act.get("field") or ""
+
+    if raw_event_type == "assigned":
+        worker_type = "issue.assigned"
+    elif raw_event_type == "state_change" or field == "state":
+        worker_type = "issue.status_changed"
+        if act.get("new_value"):
+            state_name = str(act.get("new_value"))[:60]
+    elif raw_event_type == "comment" or field == "comment":
+        worker_type = "issue.commented"
+    elif raw_event_type == "mention" or field == "mention":
+        worker_type = "issue.mentioned"
+    else:
+        worker_type = "issue.updated"
+
+    detail_lines: list[str] = []
+    for entry in entries[:5]:
+        e_act = entry.get("issue_activity") or {}
+        e_type = entry.get("event_type") or ""
+        e_field = e_act.get("field") or ""
+        actor = str(entry.get("actor_name") or "").strip()[:80]
+        prefix = f"{actor}: " if actor else ""
+        if e_type in ("comment", "mention") or e_field in ("comment", "mention"):
+            snippet = _strip_html_for_telegram(
+                e_act.get("issue_comment") or e_act.get("new_value"),
+                max_len=240,
+                workspace_id=ws_id,
+            )
+            if include_comment_body and snippet:
+                action_label = "упоминание" if (e_type == "mention" or e_field == "mention") else "комментарий"
+                detail_lines.append(f"{prefix}{action_label}: «{snippet}»")
+            else:
+                detail_lines.append(f"{prefix}новый комментарий" if e_type == "comment" or e_field == "comment" else f"{prefix}упоминание в задаче")
+        elif e_type == "state_change" or e_field == "state":
+            old_s = str(e_act.get("old_value") or "—")[:60]
+            new_s = str(e_act.get("new_value") or "—")[:60]
+            detail_lines.append(f"{prefix}статус: {old_s} → {new_s}")
+        elif e_type == "assigned":
+            detail_lines.append(f"{prefix}назначил(а) задачу на вас")
+        else:
+            label = FIELD_LABELS_RU.get(e_field, e_field or "Обновление")
+            new_s = str(e_act.get("new_value") or "")[:80]
+            if new_s and new_s != "None":
+                detail_lines.append(f"{prefix}{label}: {new_s}")
+            else:
+                detail_lines.append(f"{prefix}обновил(а) поле «{label}»")
+
+    if len(entries) > 5:
+        detail_lines.append(f"… и ещё {len(entries) - 5} обновлений")
+
+    return {
+        "event_type": worker_type,
+        "issue_key": issue_key,
+        "title": issue_name,
+        "status": state_name,
+        "details": "\n".join(detail_lines)[:1200] if detail_lines else None,
+        "issue_url": issue_url[:500] if issue_url else None,
+    }

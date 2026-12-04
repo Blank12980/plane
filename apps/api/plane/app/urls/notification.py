@@ -15,6 +15,7 @@ from plane.app.views import (
     UserTelegramLinkEndpoint,
     UserTelegramTestEndpoint,
     TelegramWebhookEndpoint,
+    TelegramWorkerActionEndpoint,
 )
 
 
@@ -78,5 +79,10 @@ urlpatterns = [
         "integrations/telegram/webhook/",
         TelegramWebhookEndpoint.as_view(),
         name="telegram-webhook",
+    ),
+    path(
+        "integrations/telegram/worker/action/",
+        TelegramWorkerActionEndpoint.as_view(),
+        name="telegram-worker-action",
     ),
 ]

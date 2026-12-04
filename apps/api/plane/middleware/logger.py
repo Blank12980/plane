@@ -52,6 +52,7 @@ SENSITIVE_HEADER_KEYS = frozenset(
         "x-csrf-token",
         "x-csrftoken",
         "x-telegram-bot-api-secret-token",
+        "x-gizmo-signature",
     }
 )
 

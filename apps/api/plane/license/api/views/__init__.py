@@ -42,6 +42,7 @@ from .notifications import (
     TelegramSettingsEndpoint,
     TelegramVerifyEndpoint,
     TelegramWebhookManageEndpoint,
+    TelegramWorkerSecretsEndpoint,
 )
 from .ai import (
     AIAPIKeysEndpoint,

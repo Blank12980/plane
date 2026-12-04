@@ -13,6 +13,7 @@ from .instance import (
 from .email_notification import EmailNotificationSettings
 from .mcp import DEFAULT_MCP_ALLOWED_SCOPES, McpSettings
 from .telegram import (
+    TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER,
     TELEGRAM_DELIVERY_MODE_POLLING,
     TELEGRAM_DELIVERY_MODE_WEBHOOK,
     TELEGRAM_DELIVERY_MODES,

@@ -58,6 +58,7 @@ from plane.license.models import (
     AIProvider,
     AIRequestLog,
     McpSettings,
+    TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER,
     TELEGRAM_DELIVERY_MODE_POLLING,
     TelegramSettings,
 )
@@ -81,6 +82,7 @@ from plane.notifications.telegram_client import TelegramAPIError, redact_bot_tok
 from plane.notifications.telegram_service import (
     get_bot_client,
     get_telegram_policy,
+    get_worker_client,
     handle_telegram_update,
 )
 from plane.settings.redis import redis_instance
@@ -807,6 +809,44 @@ class PlaygroundTelegramEndpoint(BaseAPIView):
         if action == "verify_bot":
             start = time.monotonic()
             policy = get_telegram_policy()
+            if policy["delivery_mode"] == TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER:
+                worker_client = get_worker_client()
+                if worker_client is None:
+                    return _no_store(
+                        {"ok": False, "error": "Cloudflare Worker is not configured."},
+                        status.HTTP_400_BAD_REQUEST,
+                    )
+                try:
+                    worker_client.check_health()
+                    verified = worker_client.verify_bot()
+                    bot = verified.get("bot") if isinstance(verified.get("bot"), dict) else {}
+                    wh = verified.get("webhook") if isinstance(verified.get("webhook"), dict) else {}
+                    return _no_store(
+                        {
+                            "ok": True,
+                            "action": "verify_bot",
+                            "via_worker": True,
+                            "latency_ms": _ms(start),
+                            "has_proxy": False,
+                            "proxy_url_masked": "",
+                            "bot": {
+                                "id": bot.get("id"),
+                                "username": bot.get("username"),
+                                "first_name": bot.get("first_name"),
+                            },
+                            "webhook": {
+                                "url": wh.get("url") or "",
+                                "pending_update_count": wh.get("pending_update_count", 0),
+                                "last_error_message": wh.get("last_error_message") or "",
+                            },
+                        }
+                    )
+                except TelegramAPIError as exc:
+                    return _no_store(
+                        {"ok": False, "error": redact_bot_token(str(exc)), "latency_ms": _ms(start)},
+                        status.HTTP_400_BAD_REQUEST,
+                    )
+
             client = get_bot_client()
             if client is None:
                 return _no_store({"ok": False, "error": "Telegram bot token is not configured."}, status.HTTP_400_BAD_REQUEST)
@@ -846,6 +886,38 @@ class PlaygroundTelegramEndpoint(BaseAPIView):
             if not message or len(message) > 3500:
                 return _no_store({"error": "message must be between 1 and 3500 characters."}, status.HTTP_400_BAD_REQUEST)
             link = get_object_or_404(UserTelegramLink.objects.select_related("user"), pk=link_id, is_active=True)
+            policy = get_telegram_policy()
+            if policy["delivery_mode"] == TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER:
+                worker_client = get_worker_client()
+                if worker_client is None:
+                    return _no_store({"error": "Cloudflare Worker is not configured."}, status.HTTP_400_BAD_REQUEST)
+                start = time.monotonic()
+                res = worker_client.send_event(
+                    delivery_id=str(uuid.uuid4()),
+                    event_type="system.test",
+                    chat_id=link.telegram_chat_id,
+                    title="Gizmo Playground",
+                    details=message,
+                )
+                if res.outcome != "sent":
+                    return _no_store(
+                        {"ok": False, "error": res.error, "latency_ms": _ms(start)},
+                        status.HTTP_400_BAD_REQUEST,
+                    )
+                return _no_store(
+                    {
+                        "ok": True,
+                        "action": "send_message",
+                        "via_worker": True,
+                        "latency_ms": _ms(start),
+                        "message_id": None,
+                        "recipient": {
+                            "user_email": link.user.email,
+                            "telegram_username": link.telegram_username,
+                        },
+                    }
+                )
+
             client = get_bot_client()
             if client is None:
                 return _no_store({"error": "Telegram bot token is not configured."}, status.HTTP_400_BAD_REQUEST)

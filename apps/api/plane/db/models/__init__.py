@@ -48,7 +48,7 @@ from .issue import (
 )
 from .module import Module, ModuleIssue, ModuleLink, ModuleMember, ModuleUserProperties
 from .notification import EmailNotificationLog, Notification, UserNotificationPreference
-from .telegram import TelegramLinkToken, TelegramNotificationLog, UserTelegramLink
+from .telegram import TelegramBotIdempotency, TelegramLinkToken, TelegramNotificationLog, UserTelegramLink
 from .page import Page, PageLabel, PageLog, ProjectPage, PageVersion
 from .project import (
     Project,

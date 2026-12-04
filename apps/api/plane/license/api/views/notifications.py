@@ -26,12 +26,17 @@ from plane.db.models import (
 )
 from plane.license.api.permissions import InstanceSuperAdminPermission
 from plane.license.models import (
+    TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER,
     TELEGRAM_DELIVERY_MODE_POLLING,
     TELEGRAM_DELIVERY_MODE_WEBHOOK,
     EmailNotificationSettings,
     TelegramSettings,
 )
 from plane.license.utils.encryption import encrypt_data
+from plane.notifications.cloudflare_worker_client import (
+    CloudflareWorkerClient,
+    validate_worker_url,
+)
 from plane.notifications.email_service import (
     get_email_notification_policy,
     get_smtp_status,
@@ -44,11 +49,14 @@ from plane.notifications.telegram_client import (
     validate_proxy_url,
 )
 from plane.notifications.telegram_service import (
+    BOT_USERNAME_PATTERN,
     compute_default_webhook_url,
     ensure_webhook_secret,
+    generate_worker_secret_hex,
     get_bot_client,
     get_decrypted_bot_token,
     get_decrypted_proxy_url,
+    get_decrypted_worker_hmac_secret,
     get_telegram_policy,
     invalidate_telegram_policy,
     unlink_user_telegram,
@@ -73,9 +81,20 @@ class TelegramSettingsUpdateSerializer(serializers.Serializer):
     proxy_url = serializers.CharField(required=False, allow_blank=True, max_length=512, write_only=True)
     clear_proxy_url = serializers.BooleanField(required=False, default=False)
     delivery_mode = serializers.ChoiceField(
-        choices=[TELEGRAM_DELIVERY_MODE_WEBHOOK, TELEGRAM_DELIVERY_MODE_POLLING],
+        choices=[
+            TELEGRAM_DELIVERY_MODE_WEBHOOK,
+            TELEGRAM_DELIVERY_MODE_POLLING,
+            TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER,
+        ],
         required=False,
     )
+    worker_url = serializers.CharField(required=False, allow_blank=True, max_length=500)
+    worker_api_key = serializers.CharField(required=False, allow_blank=True, max_length=256, write_only=True)
+    clear_worker_api_key = serializers.BooleanField(required=False, default=False)
+    worker_hmac_secret = serializers.CharField(required=False, allow_blank=True, max_length=256, write_only=True)
+    clear_worker_hmac_secret = serializers.BooleanField(required=False, default=False)
+    bot_username = serializers.CharField(required=False, allow_blank=True, max_length=128)
+    bot_display_name = serializers.CharField(required=False, allow_blank=True, max_length=255)
     default_user_enabled = serializers.BooleanField(required=False)
     allow_user_linking = serializers.BooleanField(required=False)
     allow_immediate_delivery = serializers.BooleanField(required=False)
@@ -131,6 +150,12 @@ def telegram_admin_payload() -> dict:
             "bot_username": policy["bot_username"],
             "bot_display_name": policy["bot_display_name"],
             "delivery_mode": policy["delivery_mode"],
+            "worker_url": policy["worker_url"],
+            "has_worker_api_key": policy["has_worker_api_key"],
+            "worker_api_key_masked": policy["worker_api_key_masked"],
+            "has_worker_hmac_secret": policy["has_worker_hmac_secret"],
+            "worker_hmac_secret_masked": policy["worker_hmac_secret_masked"],
+            "worker_action_url": policy["worker_action_url"],
             "webhook_url": policy["webhook_url"],
             "webhook_registered_at": policy["webhook_registered_at"],
             "has_webhook_secret": policy["has_webhook_secret"],
@@ -154,6 +179,8 @@ def telegram_admin_payload() -> dict:
             )
             .exclude(error_message="")
             .count(),
+            "pending_outbox": TelegramNotificationLog.objects.filter(state="pending", sent_at__isnull=True).count(),
+            "dead_outbox": TelegramNotificationLog.objects.filter(state="dead").count(),
         },
     }
 
@@ -222,6 +249,35 @@ def apply_telegram_settings_update(user, data: dict) -> tuple[dict, str | None]:
     elif raw_proxy:
         row.proxy_url_encrypted = encrypt_data(effective_proxy_url)
 
+    if "worker_url" in validated:
+        raw_worker_url = validated["worker_url"].strip()
+        if not raw_worker_url:
+            row.worker_url = ""
+        else:
+            try:
+                row.worker_url = validate_worker_url(raw_worker_url)
+            except ValueError as exc:
+                return {}, f"Некорректный URL Cloudflare Worker: {exc}"
+
+    if validated.get("clear_worker_api_key"):
+        row.worker_api_key_encrypted = ""
+    elif "worker_api_key" in validated and validated["worker_api_key"].strip():
+        row.worker_api_key_encrypted = encrypt_data(validated["worker_api_key"].strip())
+
+    if validated.get("clear_worker_hmac_secret"):
+        row.worker_hmac_secret_encrypted = ""
+    elif "worker_hmac_secret" in validated and validated["worker_hmac_secret"].strip():
+        row.worker_hmac_secret_encrypted = encrypt_data(validated["worker_hmac_secret"].strip())
+
+    if "bot_username" in validated:
+        cleaned_username = validated["bot_username"].strip().lstrip("@")
+        if cleaned_username and not BOT_USERNAME_PATTERN.match(cleaned_username):
+            return {}, "Некорректный username бота Telegram (допустимы латиница, цифры и _)."
+        row.bot_username = cleaned_username[:128]
+
+    if "bot_display_name" in validated:
+        row.bot_display_name = validated["bot_display_name"].strip()[:255]
+
     for field in (
         "enabled",
         "delivery_mode",
@@ -234,8 +290,12 @@ def apply_telegram_settings_update(user, data: dict) -> tuple[dict, str | None]:
         if field in validated:
             setattr(row, field, validated[field])
 
-    if row.enabled and not row.bot_token_encrypted:
-        return {}, "Сначала укажите и проверьте токен бота Telegram."
+    if row.enabled:
+        if row.delivery_mode == TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER:
+            if not (row.worker_url and row.worker_api_key_encrypted and row.worker_hmac_secret_encrypted and row.bot_username):
+                return {}, "Для режима Cloudflare Workers укажите Worker URL, username бота, TRACKER_API_KEY и TRACKER_HMAC_SECRET."
+        elif not row.bot_token_encrypted:
+            return {}, "Сначала укажите и проверьте токен бота Telegram."
 
     row.updated_by = user
     row.save()
@@ -289,13 +349,72 @@ class TelegramSettingsEndpoint(BaseAPIView):
 
 
 def verify_telegram_bot_connection(data: Any, *, include_can_join_groups: bool = True) -> tuple[dict, str | None]:
-    """Verify saved or candidate Telegram bot token and optional proxy via getMe + getWebhookInfo."""
+    """Verify saved or candidate Telegram bot via direct Bot API or Cloudflare Worker."""
     payload = data if isinstance(data, dict) else {}
     candidate_token = str(payload.get("bot_token") or "").strip()
     candidate_proxy = str(payload.get("proxy_url") or "").strip()
     clear_proxy = bool(payload.get("clear_proxy_url"))
+    candidate_worker_url = str(payload.get("worker_url") or "").strip()
+    candidate_worker_hmac = str(payload.get("worker_hmac_secret") or "").strip()
 
     row = TelegramSettings.load()
+    if (
+        not candidate_token
+        and (row.delivery_mode == TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER or bool(candidate_worker_url))
+    ):
+        raw_worker_url = candidate_worker_url or row.worker_url
+        if not raw_worker_url:
+            return {}, "Сначала укажите URL Cloudflare Worker."
+        try:
+            effective_worker_url = validate_worker_url(raw_worker_url)
+        except ValueError as exc:
+            return {}, f"Некорректный URL Cloudflare Worker: {exc}"
+        effective_hmac = candidate_worker_hmac or get_decrypted_worker_hmac_secret(row)
+        if not effective_hmac:
+            return {}, "Секрет TRACKER_HMAC_SECRET не задан."
+        try:
+            worker_client = CloudflareWorkerClient(effective_worker_url, effective_hmac)
+            worker_client.check_health()
+            verified = worker_client.verify_bot()
+        except TelegramAPIError as exc:
+            return {}, exc.description
+
+        bot = verified.get("bot") if isinstance(verified.get("bot"), dict) else {}
+        wh = verified.get("webhook") if isinstance(verified.get("webhook"), dict) else {}
+        if not candidate_worker_url and not candidate_worker_hmac:
+            updated_fields = []
+            if bot.get("username"):
+                row.bot_username = str(bot["username"]).lstrip("@")[:128]
+                updated_fields.append("bot_username")
+            if bot.get("first_name"):
+                row.bot_display_name = str(bot["first_name"])[:255]
+                updated_fields.append("bot_display_name")
+            if updated_fields:
+                updated_fields.append("updated_at")
+                row.save(update_fields=updated_fields)
+                invalidate_telegram_policy()
+
+        bot_info = {
+            "id": bot.get("id"),
+            "username": bot.get("username", ""),
+            "first_name": bot.get("first_name", ""),
+        }
+        if include_can_join_groups:
+            bot_info["can_join_groups"] = bool(bot.get("can_join_groups"))
+
+        return {
+            "ok": True,
+            "via_worker": True,
+            "worker_health": True,
+            "proxy_used": False,
+            "bot": bot_info,
+            "webhook": {
+                "url": wh.get("url", ""),
+                "pending_update_count": wh.get("pending_update_count", 0),
+                "last_error_message": wh.get("last_error_message", ""),
+            },
+        }, None
+
     if clear_proxy:
         effective_proxy = ""
     elif candidate_proxy:
@@ -444,3 +563,30 @@ class TelegramLinksEndpoint(BaseAPIView):
         link = get_object_or_404(UserTelegramLink.objects.select_related("user"), pk=pk)
         unlink_user_telegram(link.user, notify_chat=True)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class TelegramWorkerSecretsEndpoint(BaseAPIView):
+    """Generate and store fresh TRACKER_API_KEY and TRACKER_HMAC_SECRET for Cloudflare Worker."""
+
+    permission_classes = [InstanceSuperAdminPermission]
+
+    @invalidate_cache(path="/api/instances/", user=False)
+    def post(self, request):
+        api_key = generate_worker_secret_hex()
+        hmac_secret = generate_worker_secret_hex()
+        row = TelegramSettings.load()
+        row.worker_api_key_encrypted = encrypt_data(api_key)
+        row.worker_hmac_secret_encrypted = encrypt_data(hmac_secret)
+        row.updated_by = request.user
+        row.save(update_fields=["worker_api_key_encrypted", "worker_hmac_secret_encrypted", "updated_by", "updated_at"])
+        invalidate_telegram_policy()
+        response = Response(
+            {
+                "tracker_api_key": api_key,
+                "tracker_hmac_secret": hmac_secret,
+                "overview": telegram_admin_payload(),
+            },
+            status=status.HTTP_200_OK,
+        )
+        response["Cache-Control"] = "no-store"
+        return response

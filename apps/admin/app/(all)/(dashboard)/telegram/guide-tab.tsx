@@ -26,19 +26,51 @@ export function TelegramGuideTab() {
       </section>
 
       <section className="space-y-2">
-        <h3 className="text-14 font-medium text-primary">2. Режим Webhook vs Long Polling</h3>
+        <h3 className="text-14 font-medium text-primary">2. Режим работы: Cloudflare Workers vs Webhook / Polling</h3>
         <ul className="list-disc space-y-1 pl-5">
           <li>
-            <strong>Webhook (продакшен с HTTPS):</strong> нажмите «Зарегистрировать Webhook». Telegram будет отправлять
-            входящие команды на <code>/api/integrations/telegram/webhook/</code> с проверкой криптостойкого заголовка{" "}
+            <strong>Cloudflare Workers (рекомендуется):</strong> код бота, проверка входящих webhook Telegram (
+            <code>/webhooks/telegram</code>) и отправка уведомлений (<code>/webhooks/tracker</code>) выполняются на
+            Cloudflare Workers + D1. Основной сервер Gizmo не обращается к <code>api.telegram.org</code> и не хранит{" "}
+            <code>BOT_TOKEN</code>.
+          </li>
+          <li>
+            <strong>Webhook (прямой HTTPS на Gizmo):</strong> Telegram отправляет входящие команды на{" "}
+            <code>/api/integrations/telegram/webhook/</code> с проверкой заголовка{" "}
             <code>X-Telegram-Bot-Api-Secret-Token</code>.
           </li>
           <li>
             <strong>Long Polling (локальная сеть / разработка без HTTPS):</strong> выберите режим «Long Polling». Celery
             Beat автоматически забирает команды раз в минуту, либо запустите{" "}
-            <code>python manage.py run_telegram_bot</code> для мгновенного отклика.
+            <code>python manage.py run_telegram_bot</code>.
           </li>
         </ul>
+      </section>
+
+      <section className="space-y-2">
+        <h3 className="text-14 font-medium text-primary">
+          2.1. Развёртывание Cloudflare Worker (<code>apps/telegram-worker</code>)
+        </h3>
+        <ol className="list-decimal space-y-1 pl-5">
+          <li>
+            Создайте базу D1 и примените миграцию: <code>npx wrangler d1 create gizmo-bot-receipts</code> → впишите{" "}
+            <code>database_id</code> и <code>TRACKER_BASE_URL</code> в <code>wrangler.jsonc</code> →{" "}
+            <code>npx wrangler d1 migrations apply gizmo-bot-receipts --remote</code>.
+          </li>
+          <li>
+            На вкладке «Бот и подключение» выберите режим <strong>Cloudflare Workers</strong> и нажмите «Сгенерировать
+            секреты».
+          </li>
+          <li>
+            Загрузите секреты в Worker: <code>BOT_TOKEN</code>, <code>TELEGRAM_WEBHOOK_SECRET</code>,{" "}
+            <code>TRACKER_API_KEY</code> и <code>TRACKER_HMAC_SECRET</code> через{" "}
+            <code>npx wrangler secret put &lt;NAME&gt;</code>, затем выполните <code>npx wrangler deploy</code>.
+          </li>
+          <li>
+            Проверьте связь с российского VPS (<code>scripts/preflight_check.sh</code>) и зарегистрируйте Telegram
+            Webhook скриптом <code>python3 scripts/register_webhook.py</code>.
+          </li>
+        </ol>
       </section>
 
       <section className="space-y-2">
@@ -87,6 +119,12 @@ export function TelegramGuideTab() {
         <ul className="list-disc space-y-1 pl-5">
           <li>
             <code>/start &lt;token&gt;</code> — привязка аккаунта Gizmo
+          </li>
+          <li>
+            <code>/tasks</code> — до 10 назначенных пользователю задач
+          </li>
+          <li>
+            <code>/issue WEB-123</code> — краткая карточка задачи
           </li>
           <li>
             <code>/status</code> — текущий статус привязки и активных событий

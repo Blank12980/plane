@@ -3,6 +3,7 @@ packages:
   - packages/*
   - "!apps/api"
   - "!apps/proxy"
+  - "!apps/telegram-worker"
 
 catalog:
   "@modelcontextprotocol/sdk": 1.32.1

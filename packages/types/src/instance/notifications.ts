@@ -175,7 +175,7 @@ export type TEmailNotificationAdminOverview = {
 
 export type TEmailNotificationAdminUpdate = Partial<TEmailNotificationAdminSettings>;
 
-export type TTelegramDeliveryMode = "webhook" | "polling";
+export type TTelegramDeliveryMode = "webhook" | "polling" | "cloudflare_worker";
 
 export type TTelegramAdminSettings = {
   enabled: boolean;
@@ -186,6 +186,12 @@ export type TTelegramAdminSettings = {
   bot_username: string;
   bot_display_name: string;
   delivery_mode: TTelegramDeliveryMode;
+  worker_url: string;
+  has_worker_api_key: boolean;
+  worker_api_key_masked: string;
+  has_worker_hmac_secret: boolean;
+  worker_hmac_secret_masked: string;
+  worker_action_url: string;
   webhook_url: string;
   webhook_registered_at: string | null;
   has_webhook_secret: boolean;
@@ -206,6 +212,8 @@ export type TTelegramAdminOverview = {
     users_enabled: number;
     sent_24h: number;
     errors_24h: number;
+    pending_outbox?: number;
+    dead_outbox?: number;
   };
 };
 
@@ -216,6 +224,13 @@ export type TTelegramAdminUpdate = Partial<{
   proxy_url: string;
   clear_proxy_url: boolean;
   delivery_mode: TTelegramDeliveryMode;
+  worker_url: string;
+  worker_api_key: string;
+  clear_worker_api_key: boolean;
+  worker_hmac_secret: string;
+  clear_worker_hmac_secret: boolean;
+  bot_username: string;
+  bot_display_name: string;
   default_user_enabled: boolean;
   allow_user_linking: boolean;
   allow_immediate_delivery: boolean;
@@ -223,8 +238,16 @@ export type TTelegramAdminUpdate = Partial<{
   rate_limit_per_user_per_minute: number;
 }>;
 
+export type TTelegramWorkerSecretsResult = {
+  tracker_api_key: string;
+  tracker_hmac_secret: string;
+  overview: TTelegramAdminOverview;
+};
+
 export type TTelegramVerifyResult = {
   ok: boolean;
+  via_worker?: boolean;
+  worker_health?: boolean;
   proxy_used?: boolean;
   bot: {
     id: number;

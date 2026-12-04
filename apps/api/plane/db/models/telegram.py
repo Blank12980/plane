@@ -79,10 +79,35 @@ class TelegramLinkToken(models.Model):
         return self.used_at is None and self.expires_at > timezone.now()
 
 
-class TelegramNotificationLog(models.Model):
-    """Queue and delivery log for Telegram notifications (immediate and batched)."""
+class TelegramBotIdempotency(models.Model):
+    """Transactional idempotency store for mutating Cloudflare Worker -> Gizmo bot actions."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    idempotency_key = models.CharField(max_length=128, unique=True, db_index=True)
+    request_hash = models.CharField(max_length=64)
+    result = models.JSONField(default=dict)
+    expires_at = models.DateTimeField(db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Telegram Bot Idempotency"
+        verbose_name_plural = "Telegram Bot Idempotency Records"
+        db_table = "bot_idempotency"
+        ordering = ("-created_at",)
+
+
+class TelegramNotificationLog(models.Model):
+    """Queue and delivery log for Telegram notifications (immediate, batched, and Outbox)."""
+
+    OUTBOX_STATES = (
+        ("pending", "Pending"),
+        ("sent", "Sent"),
+        ("dead", "Dead"),
+        ("cancelled", "Cancelled"),
+    )
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    delivery_id = models.UUIDField(default=uuid.uuid4, unique=True, db_index=True)
     receiver = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
@@ -114,6 +139,10 @@ class TelegramNotificationLog(models.Model):
     event_type = models.CharField(max_length=64, blank=True, default="")
     delivery_mode = models.CharField(max_length=16, default="immediate")
     deliver_after = models.DateTimeField(null=True, blank=True)
+    state = models.CharField(max_length=16, choices=OUTBOX_STATES, default="pending", db_index=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    next_attempt_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    lease_until = models.DateTimeField(null=True, blank=True, db_index=True)
     data = models.JSONField(null=True, blank=True)
     processed_at = models.DateTimeField(null=True, blank=True)
     sent_at = models.DateTimeField(null=True, blank=True)
@@ -131,4 +160,5 @@ class TelegramNotificationLog(models.Model):
             models.Index(fields=["deliver_after", "processed_at"], name="tg_notif_deliver_idx"),
             models.Index(fields=["sent_at"], name="tg_notif_sent_at_idx"),
             models.Index(fields=["created_at"], name="tg_notif_created_at_idx"),
+            models.Index(fields=["state", "next_attempt_at", "lease_until"], name="tg_notif_outbox_idx"),
         ]

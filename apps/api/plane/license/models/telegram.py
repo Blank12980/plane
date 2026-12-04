@@ -9,9 +9,11 @@ from django.db import models
 
 TELEGRAM_DELIVERY_MODE_WEBHOOK = "webhook"
 TELEGRAM_DELIVERY_MODE_POLLING = "polling"
+TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER = "cloudflare_worker"
 TELEGRAM_DELIVERY_MODES = (
     (TELEGRAM_DELIVERY_MODE_WEBHOOK, "Webhook"),
     (TELEGRAM_DELIVERY_MODE_POLLING, "Long polling"),
+    (TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER, "Cloudflare Worker"),
 )
 
 
@@ -29,12 +31,16 @@ class TelegramSettings(models.Model):
     # Public bot handle without leading '@' (populated via Telegram getMe).
     bot_username = models.CharField(max_length=128, blank=True, default="")
     bot_display_name = models.CharField(max_length=255, blank=True, default="")
-    # How bot updates (/start, /unlink, etc.) are received: webhook (HTTPS prod) or polling (local/private LAN).
+    # How bot updates and deliveries run: webhook, polling, or cloudflare_worker.
     delivery_mode = models.CharField(
-        max_length=16,
+        max_length=24,
         choices=TELEGRAM_DELIVERY_MODES,
         default=TELEGRAM_DELIVERY_MODE_WEBHOOK,
     )
+    # Cloudflare Worker deployment URL & shared secrets (Fernet-encrypted; Worker holds BOT_TOKEN).
+    worker_url = models.CharField(max_length=500, blank=True, default="")
+    worker_api_key_encrypted = models.TextField(blank=True, default="")
+    worker_hmac_secret_encrypted = models.TextField(blank=True, default="")
     # Fernet-encrypted secret verified via X-Telegram-Bot-Api-Secret-Token header on webhook calls.
     webhook_secret_encrypted = models.TextField(blank=True, default="")
     webhook_url = models.CharField(max_length=500, blank=True, default="")

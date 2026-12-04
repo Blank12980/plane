@@ -232,6 +232,7 @@ from .notification.base import (
 )
 from .notification.telegram import (
     TelegramWebhookEndpoint,
+    TelegramWorkerActionEndpoint,
     UserNotificationScopesEndpoint,
     UserTelegramEndpoint,
     UserTelegramLinkEndpoint,

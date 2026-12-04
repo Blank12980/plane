@@ -40,6 +40,10 @@ app.conf.beat_schedule = {
         "task": "plane.bgtasks.telegram_notification_task.poll_telegram_updates",
         "schedule": crontab(minute="*"),  # Active only when delivery_mode == "polling"
     },
+    "dispatch-telegram-outbox-every-minute": {
+        "task": "plane.bgtasks.telegram_notification_task.dispatch_telegram_outbox",
+        "schedule": crontab(minute="*"),  # Active only when delivery_mode == "cloudflare_worker"
+    },
     "run-every-6-hours-for-instance-trace": {
         "task": "plane.license.bgtasks.tracer.instance_traces",
         "schedule": crontab(hour="*/6", minute=0),  # Every 6 hours

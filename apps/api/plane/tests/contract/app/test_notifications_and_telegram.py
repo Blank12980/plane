@@ -7,7 +7,20 @@ from unittest.mock import patch
 import pytest
 from rest_framework.test import APIClient
 
-from plane.db.models import TelegramLinkToken, User, UserNotificationPreference, UserTelegramLink
+from plane.db.models import (
+    Issue,
+    IssueAssignee,
+    Project,
+    ProjectMember,
+    State,
+    TelegramLinkToken,
+    TelegramNotificationLog,
+    User,
+    UserNotificationPreference,
+    UserTelegramLink,
+    Workspace,
+    WorkspaceMember,
+)
 from plane.license.api.serializers.configuration import MASKED_SECRET_VALUE
 from plane.license.models import Instance, InstanceAdmin, InstanceConfiguration, TelegramSettings
 from plane.license.utils.encryption import decrypt_data, encrypt_data
@@ -260,3 +273,164 @@ def test_god_mode_telegram_proxy_settings_and_verify(create_user):
     assert clear_res.json()["settings"]["proxy_url_masked"] == ""
     tg.refresh_from_db()
     assert tg.proxy_url_encrypted == ""
+
+
+@pytest.mark.contract
+@pytest.mark.django_db
+def test_cloudflare_worker_mode_admin_setup_and_bot_actions(create_user):
+    instance = Instance.objects.create(instance_name="Test", instance_id="inst-tg-cf", current_version="1.2.3")
+    InstanceAdmin.objects.create(instance=instance, user=create_user, role=20)
+
+    admin_client = APIClient()
+    admin_client.force_authenticate(user=create_user)
+
+    # 1. Generate Worker secrets (returned once, stored encrypted)
+    sec_res = admin_client.post("/api/instances/telegram/worker-secrets/", {}, format="json")
+    assert sec_res.status_code == 200
+    sec_data = sec_res.json()
+    api_key = sec_data["tracker_api_key"]
+    assert len(api_key) == 64
+    assert len(sec_data["tracker_hmac_secret"]) == 64
+
+    # 2. Enable cloudflare_worker mode without bot_token
+    enable_res = admin_client.patch(
+        "/api/instances/telegram/",
+        {
+            "delivery_mode": "cloudflare_worker",
+            "worker_url": "https://gizmo-bot.example.workers.dev",
+            "bot_username": "gizmo_cf_bot",
+            "enabled": True,
+        },
+        format="json",
+    )
+    assert enable_res.status_code == 200
+    assert enable_res.json()["active"] is True
+    assert enable_res.json()["settings"]["delivery_mode"] == "cloudflare_worker"
+    assert enable_res.json()["settings"]["has_bot_token"] is False
+
+    # 3. Verify via Worker (mocked CloudflareWorkerClient)
+    with (
+        patch("plane.license.api.views.notifications.CloudflareWorkerClient.check_health", return_value={"ok": True}),
+        patch(
+            "plane.license.api.views.notifications.CloudflareWorkerClient.verify_bot",
+            return_value={
+                "ok": True,
+                "bot": {"id": 999, "username": "gizmo_cf_bot", "first_name": "Gizmo CF", "can_join_groups": False},
+                "webhook": {"url": "https://gizmo-bot.example.workers.dev/webhooks/telegram", "pending_update_count": 0, "last_error_message": ""},
+            },
+        ),
+    ):
+        v_res = admin_client.post("/api/instances/telegram/verify/", {}, format="json")
+        assert v_res.status_code == 200
+        assert v_res.json()["via_worker"] is True
+        assert v_res.json()["bot"]["username"] == "gizmo_cf_bot"
+
+    # 4. Worker action endpoint requires valid Bearer key & chat_id == telegram_user_id
+    worker_client = APIClient()
+    unauth = worker_client.post(
+        "/internal/bot/action",
+        {"telegram_user_id": 5001, "chat_id": 5001, "update_id": 1, "action": "list_issues"},
+        format="json",
+    )
+    assert unauth.status_code == 401
+
+    mismatch = worker_client.post(
+        "/internal/bot/action",
+        {"telegram_user_id": 5001, "chat_id": 9999, "update_id": 2, "action": "list_issues"},
+        format="json",
+        HTTP_AUTHORIZATION=f"Bearer {api_key}",
+    )
+    assert mismatch.status_code == 400
+
+    # 5. Link flow with Idempotency-Key + conflict detection
+    user_client = APIClient()
+    user_client.force_authenticate(user=create_user)
+    token_res = user_client.post("/api/users/me/telegram/link/", {}, format="json")
+    assert token_res.status_code == 201
+    link_code = token_res.json()["token"]
+    assert len(link_code) == 43
+
+    link_payload = {
+        "telegram_user_id": 5001,
+        "chat_id": 5001,
+        "update_id": 10,
+        "action": "link",
+        "code": link_code,
+    }
+    res_link1 = worker_client.post(
+        "/internal/bot/action",
+        link_payload,
+        format="json",
+        HTTP_AUTHORIZATION=f"Bearer {api_key}",
+        HTTP_IDEMPOTENCY_KEY="tg:10",
+    )
+    assert res_link1.status_code == 200
+    assert res_link1.json() == {"kind": "linked"}
+
+    # Replay same Idempotency-Key & payload returns identical cached response
+    res_link_replay = worker_client.post(
+        "/internal/bot/action",
+        link_payload,
+        format="json",
+        HTTP_AUTHORIZATION=f"Bearer {api_key}",
+        HTTP_IDEMPOTENCY_KEY="tg:10",
+    )
+    assert res_link_replay.status_code == 200
+    assert res_link_replay.json() == {"kind": "linked"}
+
+    # Reusing same Idempotency-Key with different parameters returns 409
+    res_conflict = worker_client.post(
+        "/internal/bot/action",
+        {**link_payload, "action": "unlink"},
+        format="json",
+        HTTP_AUTHORIZATION=f"Bearer {api_key}",
+        HTTP_IDEMPOTENCY_KEY="tg:10",
+    )
+    assert res_conflict.status_code == 409
+
+    # 6. ACL isolation on list_issues and get_issue
+    ws = Workspace.objects.create(name="WS", slug="ws-cf", owner=create_user)
+    WorkspaceMember.objects.create(workspace=ws, member=create_user, role=15, is_active=True)
+    proj_allowed = Project.objects.create(name="Allowed", identifier="ALW", workspace=ws, created_by=create_user)
+    ProjectMember.objects.create(workspace=ws, project=proj_allowed, member=create_user, role=15, is_active=True)
+    state = State.objects.create(name="Todo", group="unstarted", workspace=ws, project=proj_allowed)
+    allowed_issue = Issue.objects.create(name="Visible task", workspace=ws, project=proj_allowed, state=state, created_by=create_user)
+    IssueAssignee.objects.create(workspace=ws, project=proj_allowed, issue=allowed_issue, assignee=create_user)
+
+    proj_hidden = Project.objects.create(name="Hidden", identifier="HID", workspace=ws, created_by=create_user)
+    hidden_state = State.objects.create(name="Todo", group="unstarted", workspace=ws, project=proj_hidden)
+    Issue.objects.create(name="Secret task", workspace=ws, project=proj_hidden, state=hidden_state, created_by=create_user)
+
+    list_res = worker_client.post(
+        "/api/integrations/telegram/worker/action/",
+        {"telegram_user_id": 5001, "chat_id": 5001, "update_id": 11, "action": "list_issues"},
+        format="json",
+        HTTP_AUTHORIZATION=f"Bearer {api_key}",
+    )
+    assert list_res.status_code == 200
+    assert len(list_res.json()["issues"]) == 1
+    assert list_res.json()["issues"][0]["key"] == f"ALW-{allowed_issue.sequence_id}"
+
+    forbidden_res = worker_client.post(
+        "/internal/bot/action",
+        {"telegram_user_id": 5001, "chat_id": 5001, "update_id": 12, "action": "get_issue", "issue_key": "HID-1"},
+        format="json",
+        HTTP_AUTHORIZATION=f"Bearer {api_key}",
+    )
+    assert forbidden_res.status_code == 200
+    assert forbidden_res.json() == {"kind": "not_found"}
+
+    # 7. Unlink cancels pending outbox entries
+    pending_log = TelegramNotificationLog.objects.create(receiver=create_user, state="pending", event_type="comment")
+    unlink_res = worker_client.post(
+        "/internal/bot/action",
+        {"telegram_user_id": 5001, "chat_id": 5001, "update_id": 13, "action": "unlink"},
+        format="json",
+        HTTP_AUTHORIZATION=f"Bearer {api_key}",
+        HTTP_IDEMPOTENCY_KEY="tg:13",
+    )
+    assert unlink_res.status_code == 200
+    assert unlink_res.json() == {"kind": "unlinked"}
+    pending_log.refresh_from_db()
+    assert pending_log.state == "cancelled"
+    assert not UserTelegramLink.objects.filter(user=create_user).exists()
