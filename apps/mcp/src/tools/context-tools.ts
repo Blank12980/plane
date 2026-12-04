@@ -39,6 +39,10 @@ export const contextTools = [
           last_name: me.last_name,
           email: me.email,
           is_bot: me.is_bot,
+          ...(me.user_timezone !== undefined ? { user_timezone: me.user_timezone } : {}),
+          ...(me.is_instance_admin !== undefined ? { is_instance_admin: me.is_instance_admin } : {}),
+          ...(me.is_instance_super_admin !== undefined ? { is_instance_super_admin: me.is_instance_super_admin } : {}),
+          ...(me.instance_admin_role !== undefined ? { instance_admin_role: me.instance_admin_role } : {}),
         },
         workspace_slug: workspace,
       };
@@ -53,10 +57,15 @@ export const contextTools = [
     input: {},
     annotations: READ_ONLY,
     run: async (_args, ctx) =>
-      listOf(await ctx.api.get("/users/me/workspaces/")).map((workspace) => ({
-        slug: workspace.slug,
-        name: workspace.name,
-      })),
+      listOf(await ctx.api.get("/users/me/workspaces/")).map((workspace) => {
+        const entry: Record<string, unknown> = {
+          slug: workspace.slug,
+          name: workspace.name,
+        };
+        if (workspace.id !== undefined) entry.id = workspace.id;
+        if (workspace.role !== undefined) entry.role = workspace.role;
+        return entry;
+      }),
   }),
   defineTool({
     name: "list_projects",
@@ -102,14 +111,18 @@ export const contextTools = [
         : `/workspaces/${slug}/members/`;
       const q = args.query?.trim().toLowerCase();
       return listOf(await ctx.api.get(path))
-        .map((member) => ({
-          id: member.id ?? member.member,
-          display_name: member.display_name,
-          first_name: member.first_name,
-          last_name: member.last_name,
-          email: member.email,
-          role: member.role,
-        }))
+        .map((member) => {
+          const entry: Record<string, unknown> = {
+            id: member.id ?? member.member,
+            display_name: member.display_name,
+            first_name: member.first_name,
+            last_name: member.last_name,
+            email: member.email,
+            role: member.role,
+          };
+          if (member.membership_id !== undefined) entry.membership_id = member.membership_id;
+          return entry;
+        })
         .filter((member) => {
           if (!q) return true;
           return [member.display_name, member.first_name, member.last_name, member.email].some(

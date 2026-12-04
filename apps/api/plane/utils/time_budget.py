@@ -169,6 +169,7 @@ def _recipient_ids(project_id, workspace_id):
 
 
 def _notify(*, project, entity_name, entity_id, sender, title, data):
+    recipients = _recipient_ids(project.id, project.workspace_id)
     Notification.objects.bulk_create(
         [
             Notification(
@@ -181,9 +182,22 @@ def _notify(*, project, entity_name, entity_id, sender, title, data):
                 title=title,
                 data=data,
             )
-            for recipient in _recipient_ids(project.id, project.workspace_id)
+            for recipient in recipients
         ]
     )
+    if recipients:
+        from plane.notifications.dispatcher import enqueue_time_budget_notifications
+
+        transaction.on_commit(
+            lambda: enqueue_time_budget_notifications(
+                project=project,
+                entity_name=entity_name,
+                entity_id=entity_id,
+                title=title,
+                data=data,
+                recipient_ids=recipients,
+            )
+        )
 
 
 @transaction.atomic

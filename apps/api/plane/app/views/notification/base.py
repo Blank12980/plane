@@ -315,15 +315,30 @@ class UserNotificationPreferenceEndpoint(BaseAPIView):
 
     # request the object
     def get(self, request):
-        user_notification_preference = UserNotificationPreference.objects.get(user=request.user)
-        serializer = UserNotificationPreferenceSerializer(user_notification_preference)
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        from plane.notifications.preferences import (
+            get_or_create_preference,
+            serialize_user_notification_preferences,
+        )
+
+        pref = get_or_create_preference(request.user)
+        return Response(
+            serialize_user_notification_preferences(pref, include_channel_status=True),
+            status=status.HTTP_200_OK,
+        )
 
     # update the object
     def patch(self, request):
-        user_notification_preference = UserNotificationPreference.objects.get(user=request.user)
-        serializer = UserNotificationPreferenceSerializer(user_notification_preference, data=request.data, partial=True)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data, status=status.HTTP_200_OK)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        from rest_framework import serializers as drf_serializers
+        from plane.notifications.preferences import (
+            serialize_user_notification_preferences,
+            update_user_notification_preferences,
+        )
+
+        try:
+            pref = update_user_notification_preferences(request.user, request.data)
+        except drf_serializers.ValidationError as exc:
+            return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
+        return Response(
+            serialize_user_notification_preferences(pref, include_channel_status=True),
+            status=status.HTTP_200_OK,
+        )

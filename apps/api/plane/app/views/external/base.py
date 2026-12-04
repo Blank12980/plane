@@ -3,6 +3,7 @@
 # See the LICENSE file for details.
 
 # Python import
+import html
 import os
 from typing import List, Dict, Tuple
 
@@ -145,35 +146,128 @@ def get_llm_response(task, prompt, api_key: str, model: str, provider: str) -> T
             return None, f"Error occurred while generating response from {provider}"
 
 
+MAX_GPT_PROMPT_CHARS = 16000
+
+
+def _check_gpt_rate_limit(user_id, workspace_id) -> bool:
+    """Enforce per-user (10/min) and per-workspace (60/min) quotas to prevent cross-tenant AI budget exhaustion."""
+    try:
+        import time as _time
+        from plane.settings.redis import redis_instance
+
+        ri = redis_instance()
+        minute = int(_time.time() // 60)
+        user_key = f"ai:gpt:rl:u:{user_id}:{minute}"
+        u_count = ri.incr(user_key)
+        if u_count == 1:
+            ri.expire(user_key, 65)
+        if int(u_count) > 10:
+            return False
+        if workspace_id:
+            ws_key = f"ai:gpt:rl:w:{workspace_id}:{minute}"
+            w_count = ri.incr(ws_key)
+            if w_count == 1:
+                ri.expire(ws_key, 65)
+            if int(w_count) > 60:
+                return False
+        return True
+    except Exception:
+        return True
+
+
+def _try_managed_ai_response(task: str, prompt: str, *, user=None, workspace_id=None, caller: str = "gpt_endpoint"):
+    """
+    Prefer an active, non-expired, within-budget managed AIModel from God Mode (default text model first)
+    so every AI request is logged in AIRequestLog with full token/cost/latency metrics.
+    Returns (handled, text, error).
+    """
+    try:
+        from django.db.models import F, Q
+        from django.utils import timezone
+        from plane.ai.gateway import execute_ai_request
+        from plane.license.models import AI_LOG_STATUS_SUCCESS, AIModel
+
+        now = timezone.now()
+        candidates = (
+            AIModel.objects.select_related("api_key", "api_key__provider")
+            .filter(is_active=True, api_key__is_active=True, api_key__provider__is_active=True)
+            .filter(Q(api_key__expires_at__isnull=True) | Q(api_key__expires_at__gt=now))
+            .filter(Q(api_key__budget_limit_usd__isnull=True) | Q(api_key__spent_usd__lt=F("api_key__budget_limit_usd")))
+            .order_by("-is_default", "-updated_at")
+        )
+        chosen = None
+        for item in candidates[:25]:
+            if "Text" in (item.output_modalities or []):
+                chosen = item
+                break
+        if chosen is None:
+            return False, None, None
+
+        combined = f"{task}\n{prompt}" if prompt else str(task)
+        log = execute_ai_request(
+            chosen,
+            prompt=combined[:MAX_GPT_PROMPT_CHARS],
+            params={"max_tokens": 2048},
+            caller=caller,
+            user=user,
+            workspace_id=workspace_id,
+        )
+        if log.status == AI_LOG_STATUS_SUCCESS and log.output_text:
+            return True, log.output_text, None
+        return True, None, log.error_message or "AI model returned an empty response."
+    except Exception as exc:
+        log_exception(exc)
+        return False, None, None
+
+
 class GPTIntegrationEndpoint(BaseAPIView):
     @allow_permission([ROLE.ADMIN, ROLE.MEMBER])
     def post(self, request, slug, project_id):
-        api_key, model, provider = get_llm_config()
-
-        if not api_key or not model or not provider:
-            return Response(
-                {"error": "LLM provider API key and model are required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
         task = request.data.get("task", False)
         if not task:
             return Response({"error": "Task is required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        text, error = get_llm_response(task, request.data.get("prompt", False), api_key, model, provider)
+        workspace = Workspace.objects.get(slug=slug)
+        project = Project.objects.get(pk=project_id, workspace=workspace)
+        prompt_text = request.data.get("prompt", "") or ""
+        if len(str(task)) + len(str(prompt_text)) > MAX_GPT_PROMPT_CHARS:
+            return Response(
+                {"error": f"Combined task and prompt must be {MAX_GPT_PROMPT_CHARS} characters or fewer."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not _check_gpt_rate_limit(request.user.id, workspace.id):
+            return Response(
+                {"error": "Too many AI requests. Please wait a minute."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        handled, text, error = _try_managed_ai_response(
+            str(task),
+            str(prompt_text),
+            user=request.user,
+            workspace_id=workspace.id,
+            caller="gpt_endpoint",
+        )
+        if not handled:
+            api_key, model, provider = get_llm_config()
+            if not api_key or not model or not provider:
+                return Response(
+                    {"error": "LLM provider API key and model are required"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            text, error = get_llm_response(str(task), str(prompt_text), api_key, model, provider)
+
         if not text and error:
             return Response(
                 {"error": "An internal error has occurred."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
-        workspace = Workspace.objects.get(slug=slug)
-        project = Project.objects.get(pk=project_id)
-
+        safe_text = text or ""
         return Response(
             {
-                "response": text,
-                "response_html": text.replace("\n", "<br/>"),
+                "response": safe_text,
+                "response_html": html.escape(safe_text).replace("\n", "<br/>"),
                 "project_detail": ProjectLiteSerializer(project).data,
                 "workspace_detail": WorkspaceLiteSerializer(workspace).data,
             },
@@ -184,29 +278,50 @@ class GPTIntegrationEndpoint(BaseAPIView):
 class WorkspaceGPTIntegrationEndpoint(BaseAPIView):
     @allow_permission(allowed_roles=[ROLE.ADMIN, ROLE.MEMBER], level="WORKSPACE")
     def post(self, request, slug):
-        api_key, model, provider = get_llm_config()
-
-        if not api_key or not model or not provider:
-            return Response(
-                {"error": "LLM provider API key and model are required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
         task = request.data.get("task", False)
         if not task:
             return Response({"error": "Task is required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        text, error = get_llm_response(task, request.data.get("prompt", False), api_key, model, provider)
+        workspace = Workspace.objects.filter(slug=slug).first()
+        prompt_text = request.data.get("prompt", "") or ""
+        if len(str(task)) + len(str(prompt_text)) > MAX_GPT_PROMPT_CHARS:
+            return Response(
+                {"error": f"Combined task and prompt must be {MAX_GPT_PROMPT_CHARS} characters or fewer."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not _check_gpt_rate_limit(request.user.id, workspace.id if workspace else None):
+            return Response(
+                {"error": "Too many AI requests. Please wait a minute."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        handled, text, error = _try_managed_ai_response(
+            str(task),
+            str(prompt_text),
+            user=request.user,
+            workspace_id=workspace.id if workspace else None,
+            caller="workspace_gpt",
+        )
+        if not handled:
+            api_key, model, provider = get_llm_config()
+            if not api_key or not model or not provider:
+                return Response(
+                    {"error": "LLM provider API key and model are required"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            text, error = get_llm_response(str(task), str(prompt_text), api_key, model, provider)
+
         if not text and error:
             return Response(
                 {"error": "An internal error has occurred."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
+        safe_text = text or ""
         return Response(
             {
-                "response": text,
-                "response_html": text.replace("\n", "<br/>"),
+                "response": safe_text,
+                "response_html": html.escape(safe_text).replace("\n", "<br/>"),
             },
             status=status.HTTP_200_OK,
         )

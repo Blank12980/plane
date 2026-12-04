@@ -32,7 +32,13 @@ API_TOKEN_SCOPES = (
     "cycles:write",
     "modules:write",
     "intake:write",
+    "user:settings",
+    "workspace:admin",
+    "instance:admin",
 )
+
+# High-privilege scopes that are NEVER granted implicitly to legacy unscoped (scopes=[]) tokens.
+EXPLICIT_OPT_IN_SCOPES = frozenset({"instance:admin"})
 
 
 def default_token_scopes():
@@ -86,7 +92,10 @@ class APIToken(BaseModel):
         return bool(self.scopes)
 
     def has_scope(self, scope):
-        # Legacy tokens without scopes keep full access
+        # High-privilege scopes must always be granted explicitly on the token.
+        if scope in EXPLICIT_OPT_IN_SCOPES:
+            return scope in (self.scopes or [])
+        # Legacy tokens without scopes keep full access for standard scopes
         if not self.scopes:
             return True
         return scope in self.scopes
@@ -109,12 +118,19 @@ class APIActivityLog(BaseModel):
     # Meta information
     ip_address = models.GenericIPAddressField(null=True, blank=True)
     user_agent = models.CharField(max_length=512, null=True, blank=True)
+    mcp_tool = models.CharField(max_length=128, null=True, blank=True, db_index=True)
+    token_source = models.CharField(max_length=16, null=True, blank=True, db_index=True)
+    duration_ms = models.PositiveIntegerField(null=True, blank=True)
 
     class Meta:
         verbose_name = "API Activity Log"
         verbose_name_plural = "API Activity Logs"
         db_table = "api_activity_logs"
         ordering = ("-created_at",)
+        indexes = [
+            models.Index(fields=["-created_at"], name="api_activity_created_idx"),
+            models.Index(fields=["mcp_tool", "-created_at"], name="api_activity_mcp_tool_idx"),
+        ]
 
     def __str__(self):
         return str(self.token_identifier)

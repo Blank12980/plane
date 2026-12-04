@@ -7,7 +7,12 @@
 export const CORE_HEADER_SEGMENT_LABELS: Record<string, string> = {
   general: "General",
   ai: "Artificial Intelligence",
+  playground: "Playground",
   email: "Email",
+  telegram: "Telegram",
+  mail: "Mail",
+  mcp: "MCP",
+  users: "Users",
   authentication: "Authentication",
   image: "Image",
   google: "Google",

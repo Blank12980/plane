@@ -17,6 +17,7 @@ import { useInstance } from "@/hooks/store";
 import type { Route } from "./+types/page";
 // local
 import { InstanceEmailForm } from "./email-config-form";
+import { EmailNotificationPolicySection } from "./email-notifications-policy";
 
 const InstanceEmailPage = observer(function InstanceEmailPage(_props: Route.ComponentProps) {
   // store
@@ -63,10 +64,13 @@ const InstanceEmailPage = observer(function InstanceEmailPage(_props: Route.Comp
         title: "Безопасная отправка писем с вашего собственного экземпляра",
         description: (
           <>
-            Gizmo может отправлять полезные письма вам и вашим пользователям с вашего собственного экземпляра без обращения к интернету.
+            Gizmo может отправлять полезные письма вам и вашим пользователям с вашего собственного экземпляра без
+            обращения к интернету.
             <div className="text-13 font-regular text-tertiary">
               Настройте параметры ниже и обязательно проверьте их перед сохранением.&nbsp;
-              <span className="text-danger-primary">Неверная настройка может привести к недоставке писем и ошибкам.</span>
+              <span className="text-danger-primary">
+                Неверная настройка может привести к недоставке писем и ошибкам.
+              </span>
             </div>
           </>
         ),
@@ -94,6 +98,7 @@ const InstanceEmailPage = observer(function InstanceEmailPage(_props: Route.Comp
           )}
         </>
       )}
+      {!isLoading && <EmailNotificationPolicySection />}
     </PageWrapper>
   );
 });

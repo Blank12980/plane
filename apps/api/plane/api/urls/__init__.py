@@ -15,6 +15,8 @@ from .work_item import urlpatterns as work_item_patterns
 from .invite import urlpatterns as invite_patterns
 from .sticky import urlpatterns as sticky_patterns
 from .tag import urlpatterns as tag_patterns
+from .workspace_admin import urlpatterns as workspace_admin_patterns
+from .instance_admin import urlpatterns as instance_admin_patterns
 
 urlpatterns = [
     *asset_patterns,
@@ -30,4 +32,6 @@ urlpatterns = [
     *invite_patterns,
     *sticky_patterns,
     *tag_patterns,
+    *workspace_admin_patterns,
+    *instance_admin_patterns,
 ]

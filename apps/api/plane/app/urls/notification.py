@@ -10,6 +10,11 @@ from plane.app.views import (
     UnreadNotificationEndpoint,
     MarkAllReadNotificationViewSet,
     UserNotificationPreferenceEndpoint,
+    UserNotificationScopesEndpoint,
+    UserTelegramEndpoint,
+    UserTelegramLinkEndpoint,
+    UserTelegramTestEndpoint,
+    TelegramWebhookEndpoint,
 )
 
 
@@ -48,5 +53,30 @@ urlpatterns = [
         "users/me/notification-preferences/",
         UserNotificationPreferenceEndpoint.as_view(),
         name="user-notification-preferences",
+    ),
+    path(
+        "users/me/notification-scopes/",
+        UserNotificationScopesEndpoint.as_view(),
+        name="user-notification-scopes",
+    ),
+    path(
+        "users/me/telegram/",
+        UserTelegramEndpoint.as_view(),
+        name="user-telegram",
+    ),
+    path(
+        "users/me/telegram/link/",
+        UserTelegramLinkEndpoint.as_view(),
+        name="user-telegram-link",
+    ),
+    path(
+        "users/me/telegram/test/",
+        UserTelegramTestEndpoint.as_view(),
+        name="user-telegram-test",
+    ),
+    path(
+        "integrations/telegram/webhook/",
+        TelegramWebhookEndpoint.as_view(),
+        name="telegram-webhook",
     ),
 ]

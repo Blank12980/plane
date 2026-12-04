@@ -25,4 +25,16 @@ class NotificationSerializer(BaseSerializer):
 class UserNotificationPreferenceSerializer(BaseSerializer):
     class Meta:
         model = UserNotificationPreference
-        fields = "__all__"
+        fields = (
+            "id",
+            "property_change",
+            "state_change",
+            "comment",
+            "mention",
+            "issue_completed",
+            "email_enabled",
+            "telegram_enabled",
+            "email_preferences",
+            "telegram_preferences",
+        )
+        read_only_fields = ("id",)

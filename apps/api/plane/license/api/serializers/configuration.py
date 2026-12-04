@@ -4,7 +4,9 @@
 
 from .base import BaseSerializer
 from plane.license.models import InstanceConfiguration
-from plane.license.utils.encryption import decrypt_data
+
+# Sentinel returned for non-empty encrypted secrets so plaintext secrets are never exposed in GET responses.
+MASKED_SECRET_VALUE = "••••••••"
 
 
 class InstanceConfigurationSerializer(BaseSerializer):
@@ -14,8 +16,9 @@ class InstanceConfigurationSerializer(BaseSerializer):
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
-        # Decrypt secrets value
-        if instance.is_encrypted and instance.value is not None:
-            data["value"] = decrypt_data(instance.value)
-
+        if instance.is_encrypted:
+            data["is_secret_set"] = bool(instance.value)
+            data["value"] = MASKED_SECRET_VALUE if instance.value else ""
+        else:
+            data["is_secret_set"] = False
         return data

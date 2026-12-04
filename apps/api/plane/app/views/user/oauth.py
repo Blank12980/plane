@@ -6,6 +6,7 @@
 
 # Django imports
 from django.core import signing
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
@@ -15,7 +16,7 @@ from rest_framework.response import Response
 
 # Module imports
 from plane.app.views.base import BaseAPIView
-from plane.app.views.user.mcp import connectable_workspaces
+from plane.app.views.user.mcp import _is_super_admin, _visible_scopes_for_user, connectable_workspaces
 from plane.db.models import OAuthAuthorizationRequest
 from plane.db.models.api import API_TOKEN_SCOPES
 from plane.utils import oauth
@@ -85,8 +86,11 @@ class OAuthConsentEndpoint(BaseAPIView):
                 "user": {"display_name": request.user.display_name, "email": request.user.email},
                 "scopes": {
                     "requested": auth_request.requested_scopes,
-                    "allowed": policy["allowed_scopes"],
-                    "default": oauth.default_scopes(auth_request.requested_scopes, policy),
+                    "allowed": _visible_scopes_for_user(request.user, policy["allowed_scopes"]),
+                    "default": oauth.default_scopes(
+                        auth_request.requested_scopes,
+                        {**policy, "allowed_scopes": _visible_scopes_for_user(request.user, policy["allowed_scopes"])},
+                    ),
                 },
                 "workspaces": [{"slug": w.slug, "name": w.name} for w in connectable_workspaces(request.user)],
                 "allow_all_workspaces": policy["allow_all_workspaces"],
@@ -103,9 +107,6 @@ class OAuthConsentEndpoint(BaseAPIView):
         policy = get_mcp_policy()
         if (disabled := self.disabled_response(policy)) is not None:
             return disabled
-        auth_request, error = self.get_request_or_error(request_id)
-        if error is not None:
-            return error
         serializer = ConsentDecisionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -115,49 +116,73 @@ class OAuthConsentEndpoint(BaseAPIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        if data["decision"] == "deny":
-            auth_request.delete()
-            url = oauth.append_query(auth_request.redirect_uri, {"error": "access_denied", "state": auth_request.state})
-            return Response({"redirect_url": url}, status=status.HTTP_200_OK)
-
-        scopes = [scope for scope in API_TOKEN_SCOPES if scope in (data.get("scopes") or [])]
-        denied = sorted(set(scopes) - set(policy["allowed_scopes"]))
-        if denied:
-            return Response(
-                {"scopes": [f"These scopes are not allowed on this instance: {', '.join(denied)}"]},
-                status=status.HTTP_400_BAD_REQUEST,
+        with transaction.atomic():
+            auth_request = (
+                OAuthAuthorizationRequest.objects.select_for_update()
+                .select_related("client")
+                .filter(request_id=request_id)
+                .first()
             )
-        if "read" not in scopes:
-            return Response({"scopes": ["The read scope is required."]}, status=status.HTTP_400_BAD_REQUEST)
-
-        workspaces = connectable_workspaces(request.user)
-        if data["all_workspaces"]:
-            if data.get("workspace_slug"):
+            if auth_request is None or auth_request.expires_at <= timezone.now():
                 return Response(
-                    {"workspace_slug": ["Choose one workspace or all of them, not both."]},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            if not policy["allow_all_workspaces"]:
-                return Response(
-                    {"all_workspaces": ["The instance administrator does not allow access to all workspaces."]},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            if not workspaces.exists():
-                return Response(
-                    {"all_workspaces": ["You do not belong to any workspace."]}, status=status.HTTP_400_BAD_REQUEST
-                )
-            workspace = None
-        else:
-            workspace = workspaces.filter(slug=data.get("workspace_slug") or "").first()
-            if workspace is None:
-                return Response(
-                    {"workspace_slug": ["Choose a workspace you belong to."]}, status=status.HTTP_400_BAD_REQUEST
+                    {"error": "This connection request has expired. Start the connection again in the application."},
+                    status=status.HTTP_404_NOT_FOUND,
                 )
 
-        code = oauth.create_authorization_code(auth_request, request.user, scopes, workspace)
-        auth_request.delete()
-        url = oauth.append_query(auth_request.redirect_uri, {"code": code, "state": auth_request.state})
-        return Response({"redirect_url": url}, status=status.HTTP_200_OK)
+            if data["decision"] == "deny":
+                auth_request.delete()
+                url = oauth.append_query(auth_request.redirect_uri, {"error": "access_denied", "state": auth_request.state})
+                return Response({"redirect_url": url}, status=status.HTTP_200_OK)
+
+            scopes = [scope for scope in API_TOKEN_SCOPES if scope in (data.get("scopes") or [])]
+            denied = sorted(set(scopes) - set(policy["allowed_scopes"]))
+            if denied:
+                return Response(
+                    {"scopes": [f"These scopes are not allowed on this instance: {', '.join(denied)}"]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if "read" not in scopes:
+                return Response({"scopes": ["The read scope is required."]}, status=status.HTTP_400_BAD_REQUEST)
+            if "instance:admin" in scopes:
+                if not _is_super_admin(request.user):
+                    return Response(
+                        {"scopes": ["Only an instance super administrator can approve 'instance:admin'."]},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+                if not data["all_workspaces"]:
+                    return Response(
+                        {"all_workspaces": ["'instance:admin' requires access across all workspaces."]},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+            workspaces = connectable_workspaces(request.user)
+            if data["all_workspaces"]:
+                if data.get("workspace_slug"):
+                    return Response(
+                        {"workspace_slug": ["Choose one workspace or all of them, not both."]},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if not policy["allow_all_workspaces"]:
+                    return Response(
+                        {"all_workspaces": ["The instance administrator does not allow access to all workspaces."]},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if not workspaces.exists() and "instance:admin" not in scopes:
+                    return Response(
+                        {"all_workspaces": ["You do not belong to any workspace."]}, status=status.HTTP_400_BAD_REQUEST
+                    )
+                workspace = None
+            else:
+                workspace = workspaces.filter(slug=data.get("workspace_slug") or "").first()
+                if workspace is None:
+                    return Response(
+                        {"workspace_slug": ["Choose a workspace you belong to."]}, status=status.HTTP_400_BAD_REQUEST
+                    )
+
+            code = oauth.create_authorization_code(auth_request, request.user, scopes, workspace)
+            auth_request.delete()
+            url = oauth.append_query(auth_request.redirect_uri, {"code": code, "state": auth_request.state})
+            return Response({"redirect_url": url}, status=status.HTTP_200_OK)
 
 
 class UserOAuthConnectionEndpoint(BaseAPIView):

@@ -9,9 +9,11 @@ from django.db import models
 # Module imports
 from plane.db.models.api import API_TOKEN_SCOPES
 
-# Scopes users may grant to an MCP token unless the instance administrator narrows the list. Deleting work items stays
-# off by default: it is only for tokens an administrator creates deliberately.
-DEFAULT_MCP_ALLOWED_SCOPES = [scope for scope in API_TOKEN_SCOPES if scope != "issues:delete"]
+# Scopes users may grant to an MCP token unless the instance administrator narrows the list. Deleting work items
+# and instance-wide superadmin operations stay off by default: they must be enabled deliberately in God Mode.
+DEFAULT_MCP_ALLOWED_SCOPES = [
+    scope for scope in API_TOKEN_SCOPES if scope not in ("issues:delete", "instance:admin")
+]
 
 
 def default_mcp_allowed_scopes():

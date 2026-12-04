@@ -68,10 +68,12 @@ class APITokenCreateSerializer(APITokenSerializer):
 
     def validate(self, attrs):
         slug = attrs.pop("workspace_slug", None)
+        user = self.context["request"].user
+        scopes = attrs.get("scopes") or []
         if slug:
             workspace_id = (
                 WorkspaceMember.objects.filter(
-                    member=self.context["request"].user, workspace__slug=slug, is_active=True
+                    member=user, workspace__slug=slug, is_active=True
                 )
                 .values_list("workspace_id", flat=True)
                 .first()
@@ -79,6 +81,18 @@ class APITokenCreateSerializer(APITokenSerializer):
             if workspace_id is None:
                 raise serializers.ValidationError({"workspace_slug": ["You are not a member of this workspace."]})
             attrs["workspace_id"] = workspace_id
+
+        if "instance:admin" in scopes:
+            from plane.app.views.user.mcp import _is_super_admin
+
+            if not _is_super_admin(user):
+                raise serializers.ValidationError(
+                    {"scopes": ["Only an instance super administrator can create a token with 'instance:admin'."]}
+                )
+            if attrs.get("workspace_id"):
+                raise serializers.ValidationError(
+                    {"workspace_slug": ["Tokens with 'instance:admin' cannot be bound to a single workspace."]}
+                )
         return attrs
 
 

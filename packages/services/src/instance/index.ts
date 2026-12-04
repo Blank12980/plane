@@ -4,6 +4,9 @@
  * See the LICENSE file for details.
  */
 
+export * from "./ai-management.service";
 export * from "./instance.service";
 export * from "./mailbox.service";
 export * from "./mcp.service";
+export * from "./notifications.service";
+export * from "./playground.service";

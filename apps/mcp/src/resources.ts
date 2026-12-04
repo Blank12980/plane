@@ -23,8 +23,9 @@ export function registerResources(server: McpServer, ctx: ToolContext) {
     new ResourceTemplate("gizmo://workspace/{slug}/projects", { list: undefined }),
     { title: "Projects of a workspace", mimeType: "application/json" },
     async (uri, { slug }) => {
-      const workspace = resolveWorkspace(ctx, single(slug));
-      const data = await ctx.api.get(`/workspaces/${workspace}/projects/`, { per_page: MAX_PER_PAGE });
+      const resourceCtx: ToolContext = { ...ctx, api: ctx.api.withTool("resource:workspace-projects") };
+      const workspace = resolveWorkspace(resourceCtx, single(slug));
+      const data = await resourceCtx.api.get(`/workspaces/${workspace}/projects/`, { per_page: MAX_PER_PAGE });
       return json(uri, listOf(data).map(summarizeProject));
     }
   );
@@ -34,8 +35,9 @@ export function registerResources(server: McpServer, ctx: ToolContext) {
     new ResourceTemplate("gizmo://workspace/{slug}/tags", { list: undefined }),
     { title: "Workspace tags", mimeType: "application/json" },
     async (uri, { slug }) => {
-      const workspace = resolveWorkspace(ctx, single(slug));
-      return json(uri, await ctx.api.get(`/workspaces/${workspace}/tags/`));
+      const resourceCtx: ToolContext = { ...ctx, api: ctx.api.withTool("resource:workspace-tags") };
+      const workspace = resolveWorkspace(resourceCtx, single(slug));
+      return json(uri, await resourceCtx.api.get(`/workspaces/${workspace}/tags/`));
     }
   );
 
@@ -49,9 +51,10 @@ export function registerResources(server: McpServer, ctx: ToolContext) {
         mimeType: "application/json",
       },
       async (uri, { project }) => {
-        const workspace = resolveWorkspace(ctx);
-        const projectId = await resolveProject(ctx, workspace, single(project));
-        const data = await ctx.api.get(`/workspaces/${workspace}/projects/${projectId}/${kind}/`, {
+        const resourceCtx: ToolContext = { ...ctx, api: ctx.api.withTool(`resource:project-${kind}`) };
+        const workspace = resolveWorkspace(resourceCtx);
+        const projectId = await resolveProject(resourceCtx, workspace, single(project));
+        const data = await resourceCtx.api.get(`/workspaces/${workspace}/projects/${projectId}/${kind}/`, {
           per_page: MAX_PER_PAGE,
         });
         return json(uri, listOf(data));
@@ -64,8 +67,9 @@ export function registerResources(server: McpServer, ctx: ToolContext) {
     new ResourceTemplate("gizmo://work-item/{key}", { list: undefined }),
     { title: "Work item by key (PROJ-123)", mimeType: "application/json" },
     async (uri, { key }) => {
-      const workspace = resolveWorkspace(ctx);
-      const resolved = await resolveWorkItem(ctx, workspace, single(key));
+      const resourceCtx: ToolContext = { ...ctx, api: ctx.api.withTool("resource:work-item") };
+      const workspace = resolveWorkspace(resourceCtx);
+      const resolved = await resolveWorkItem(resourceCtx, workspace, single(key));
       return json(uri, { key: resolved.key, ...summarizeWorkItem(resolved.item, { withDescription: true }) });
     }
   );

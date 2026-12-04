@@ -58,15 +58,30 @@ describe("tool catalogue", () => {
         "add_link",
         "add_work_items_to_cycle",
         "add_work_items_to_module",
+        "admin_list_users",
+        "admin_list_workspaces",
+        "admin_manage_workspace",
+        "admin_manage_workspace_members",
+        "admin_update_user",
         "create_cycle",
         "create_label",
         "create_tag",
         "create_work_item",
+        "create_workspace_webhook",
         "delete_work_item",
         "delete_worklog",
+        "delete_workspace_webhook",
+        "get_instance_settings",
+        "get_mcp_settings",
+        "get_my_notifications",
+        "get_my_settings",
+        "get_my_telegram",
         "get_project",
+        "get_smtp_settings",
+        "get_telegram_settings",
         "get_time_budget",
         "get_work_item",
+        "get_workspace_settings",
         "list_activity",
         "list_comments",
         "list_cycles",
@@ -77,20 +92,39 @@ describe("tool catalogue", () => {
         "list_projects",
         "list_states",
         "list_tags",
+        "list_telegram_links",
         "list_work_items",
         "list_workspaces",
         "list_worklogs",
+        "list_workspace_webhooks",
         "log_time",
+        "manage_telegram_webhook",
+        "remove_workspace_member",
         "search_comments",
         "search_work_items",
+        "send_test_smtp_email",
         "set_deadline",
         "set_work_item_tags",
+        "start_telegram_link",
+        "test_my_telegram",
         "time_report",
         "transfer_cycle_work_items",
         "triage_intake",
+        "unlink_my_telegram",
+        "unlink_user_telegram",
         "update_comment",
+        "update_instance_settings",
+        "update_mcp_settings",
+        "update_my_notifications",
+        "update_my_settings",
+        "update_project_settings",
+        "update_smtp_settings",
+        "update_telegram_settings",
         "update_work_item",
         "update_worklog",
+        "update_workspace_member_role",
+        "update_workspace_settings",
+        "verify_telegram_bot",
         "whoami",
       ].toSorted()
     );
@@ -98,9 +132,15 @@ describe("tool catalogue", () => {
     expect(byName.list_projects.annotations?.readOnlyHint).toBe(true);
     expect(byName.delete_work_item.annotations?.destructiveHint).toBe(true);
     expect(byName.delete_worklog.annotations?.destructiveHint).toBe(true);
+    expect(byName.unlink_my_telegram.annotations?.destructiveHint).toBe(true);
+    expect(byName.remove_workspace_member.annotations?.destructiveHint).toBe(true);
+    expect(byName.unlink_user_telegram.annotations?.destructiveHint).toBe(true);
     expect(byName.create_work_item.annotations?.readOnlyHint).toBe(false);
     expect(byName.create_work_item.annotations?.destructiveHint).toBe(false);
     expect(byName.delete_work_item.description).toContain("issues:delete");
+    expect(byName.update_my_notifications.description).toContain("user:settings");
+    expect(byName.update_workspace_settings.description).toContain("workspace:admin");
+    expect(byName.update_smtp_settings.description).toContain("instance:admin");
     // every tool accepts an explicit workspace
     for (const tool of tools) expect(Object.keys(tool.inputSchema.properties ?? {})).toContain("workspace_slug");
   });
@@ -592,5 +632,104 @@ describe("tokens for several workspaces", () => {
     const result = await call(client, "list_projects");
     expect(result.isError).toBe(true);
     expect(result.text).toContain("list_workspaces");
+  });
+});
+
+describe("user settings, workspace admin, and instance superadmin tools", () => {
+  it("reads and updates user settings, notifications, and Telegram linking", async () => {
+    const { client, api } = await connect({
+      "GET /users/me/notification-preferences/": () => ({
+        email_enabled: true,
+        telegram_enabled: false,
+      }),
+      "GET /users/me/notification-scopes/": () => ({
+        workspaces: [{ id: "11111111-1111-4111-8111-111111111111", slug: WS, name: "Acme" }],
+        projects: [],
+      }),
+      "PATCH /users/me/notification-preferences/": ({ body }) => ({
+        email_enabled: true,
+        telegram_enabled: true,
+        echo: body,
+      }),
+      "POST /users/me/telegram/link/": () => ({
+        deep_link: "https://t.me/gizmo_bot?start=abc123",
+        command: "/start abc123",
+        bot_username: "gizmo_bot",
+      }),
+      "DELETE /users/me/telegram/": () => ({ unlinked: true }),
+    });
+
+    const prefs = await call(client, "get_my_notifications", { include_scopes: true });
+    expect(prefs.isError).toBe(false);
+    expect(prefs.data.available_scopes.workspaces).toHaveLength(1);
+
+    const updated = await call(client, "update_my_notifications", {
+      telegram_enabled: true,
+      telegram_preferences: {
+        events: { mention: true, property_change: false },
+        delivery_mode: "immediate",
+        quiet_hours: { enabled: true, start: "22:00", end: "08:00", mute: true },
+      },
+    });
+    expect(updated.isError).toBe(false);
+    expect(api.calls.at(-1)?.path).toBe("/users/me/notification-preferences/");
+
+    const link = await call(client, "start_telegram_link");
+    expect(link.isError).toBe(false);
+    expect(link.data.deep_link).toContain("t.me/gizmo_bot");
+
+    const unlinked = await call(client, "unlink_my_telegram", { confirm: true });
+    expect(unlinked.isError).toBe(false);
+    expect(unlinked.data.unlinked).toBe(true);
+  });
+
+  it("updates workspace settings and enforces confirmation on destructive workspace actions", async () => {
+    const membershipId = "22222222-2222-4222-8222-222222222222";
+    const { client, api } = await connect({
+      [`PATCH /workspaces/${WS}/settings/`]: ({ body }) => ({ slug: WS, ...(body as Record<string, unknown>) }),
+      [`DELETE /workspaces/${WS}/members/${membershipId}/`]: () => undefined,
+    });
+
+    const updated = await call(client, "update_workspace_settings", { name: "Acme Corp", timezone: "Europe/Moscow" });
+    expect(updated.isError).toBe(false);
+    expect(updated.data).toMatchObject({ slug: WS, name: "Acme Corp", timezone: "Europe/Moscow" });
+
+    const removed = await call(client, "remove_workspace_member", { membership_id: membershipId, confirm: true });
+    expect(removed.isError).toBe(false);
+    expect(api.calls.at(-1)?.method).toBe("DELETE");
+  });
+
+  it("manages instance settings and guards destructive superadmin operations", async () => {
+    const wsId = "33333333-3333-4333-8333-333333333333";
+    const { client } = await connect({
+      "GET /instance/smtp/": () => ({ active: true, smtp: { has_password: true, email_host: "smtp.example.com" } }),
+      "PATCH /instance/smtp/": ({ body }) => ({ ok: true, received: body }),
+      "PATCH /instance/mcp/": ({ body }) => ({ settings: body }),
+      "DELETE /instance/workspaces/33333333-3333-4333-8333-333333333333/": () => undefined,
+    });
+
+    const smtp = await call(client, "get_smtp_settings");
+    expect(smtp.isError).toBe(false);
+    expect(smtp.data.smtp.has_password).toBe(true);
+
+    // Disabling MCP without explicit confirmation must fail client-side before calling API
+    const blockedDisable = await call(client, "update_mcp_settings", { enabled: false });
+    expect(blockedDisable.isError).toBe(true);
+    expect(blockedDisable.text).toContain("confirm_disable_mcp");
+
+    const allowedDisable = await call(client, "update_mcp_settings", { enabled: false, confirm_disable_mcp: true });
+    expect(allowedDisable.isError).toBe(false);
+
+    // Deleting a workspace without confirm: true must fail
+    const blockedWsDelete = await call(client, "admin_manage_workspace", { action: "delete", workspace_id: wsId });
+    expect(blockedWsDelete.isError).toBe(true);
+
+    const deletedWs = await call(client, "admin_manage_workspace", {
+      action: "delete",
+      workspace_id: wsId,
+      confirm: true,
+    });
+    expect(deletedWs.isError).toBe(false);
+    expect(deletedWs.data.deleted).toBe(true);
   });
 });

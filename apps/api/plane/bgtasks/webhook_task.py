@@ -224,21 +224,19 @@ def send_webhook_deactivation_email(webhook_id: str, receiver_id: str, current_s
         html_content = render_to_string("emails/notifications/webhook-deactivate.html", context)
         text_content = generate_plain_text_from_html(html_content)
 
-        # Set the email connection
-        connection = get_connection(
-            host=EMAIL_HOST,
-            port=int(EMAIL_PORT),
-            username=EMAIL_HOST_USER,
-            password=EMAIL_HOST_PASSWORD,
-            use_tls=EMAIL_USE_TLS == "1",
-            use_ssl=EMAIL_USE_SSL == "1",
-        )
+        # Set the email connection via hardened helper (checks ENABLE_SMTP, valid port, mutually exclusive TLS/SSL)
+        from plane.notifications.email_service import build_smtp_connection
+
+        connection, safe_from = build_smtp_connection(timeout=15)
+        if connection is None:
+            logger.info("SMTP is disabled or not configured; skipping webhook deactivation email.")
+            return
 
         # Create the email message
         msg = EmailMultiAlternatives(
             subject=subject,
             body=text_content,
-            from_email=EMAIL_FROM,
+            from_email=safe_from,
             to=[receiver.email],
             connection=connection,
         )
@@ -325,10 +323,30 @@ def webhook_send_task(
         return
 
     try:
-        # Send the webhook event
-        response = requests.post(webhook.url, headers=headers, json=payload, timeout=30)
+        # Re-validate resolved IP at delivery time (mitigates DNS rebinding) and disable redirects (mitigates SSRF).
+        from plane.app.serializers.webhook import validate_public_webhook_url
 
-        # Log the webhook request
+        try:
+            validate_public_webhook_url(webhook.url)
+        except Exception as ssrf_err:
+            save_webhook_log(
+                webhook=webhook,
+                request_method=action,
+                request_headers=headers,
+                request_body=payload,
+                response_status=400,
+                response_headers="",
+                response_body="Blocked webhook target URL (non-public or invalid address).",
+                retry_count=self.request.retries,
+                event_type=event,
+            )
+            logger.warning(f"Blocked webhook {webhook.id} due to SSRF check: {ssrf_err}")
+            return
+
+        # Send the webhook event without following redirects
+        response = requests.post(webhook.url, headers=headers, json=payload, timeout=30, allow_redirects=False)
+
+        # Log the webhook request (truncate response body to limit exposure/storage)
         save_webhook_log(
             webhook=webhook,
             request_method=action,
@@ -336,7 +354,7 @@ def webhook_send_task(
             request_body=payload,
             response_status=response.status_code,
             response_headers=response.headers,
-            response_body=response.text,
+            response_body=(response.text or "")[:2000],
             retry_count=self.request.retries,
             event_type=event,
         )

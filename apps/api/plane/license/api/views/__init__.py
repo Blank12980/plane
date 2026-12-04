@@ -36,3 +36,26 @@ from .mailbox import (
 )
 from .user import InstanceUserEndpoint, InstanceUserPasswordEndpoint
 from .mcp import McpSettingsEndpoint, McpTokensEndpoint, McpActivityEndpoint, McpOAuthConnectionsEndpoint
+from .notifications import (
+    EmailNotificationSettingsEndpoint,
+    TelegramLinksEndpoint,
+    TelegramSettingsEndpoint,
+    TelegramVerifyEndpoint,
+    TelegramWebhookManageEndpoint,
+)
+from .ai import (
+    AIAPIKeysEndpoint,
+    AIMediaAssetEndpoint,
+    AIModelBenchmarkEndpoint,
+    AIModelsEndpoint,
+    AIOverviewEndpoint,
+    AIProvidersEndpoint,
+    AIRequestLogsEndpoint,
+)
+from .playground import (
+    PlaygroundAiEndpoint,
+    PlaygroundDiagnosticsEndpoint,
+    PlaygroundSmtpEndpoint,
+    PlaygroundTargetsEndpoint,
+    PlaygroundTelegramEndpoint,
+)

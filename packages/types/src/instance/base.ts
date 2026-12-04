@@ -62,6 +62,10 @@ export interface IInstanceConfig {
   has_llm_configured: boolean;
   file_size_limit: number | undefined;
   is_smtp_configured: boolean;
+  is_email_notifications_enabled?: boolean;
+  is_telegram_enabled?: boolean;
+  telegram_bot_username?: string;
+  telegram_allow_user_linking?: boolean;
   app_base_url: string | undefined;
   space_base_url: string | undefined;
   admin_base_url: string | undefined;

@@ -42,9 +42,11 @@ class APIKeyAuthentication(authentication.BaseAuthentication):
         except APIToken.DoesNotExist:
             raise AuthenticationFailed("Given API token is not valid")
 
-        # save api token last used
-        api_token.last_used = timezone.now()
-        api_token.save(update_fields=["last_used"])
+        # Debounce last_used writes to at most once per 60s to avoid DB write amplification
+        now = timezone.now()
+        if api_token.last_used is None or (now - api_token.last_used).total_seconds() >= 60:
+            api_token.last_used = now
+            api_token.save(update_fields=["last_used"])
         return api_token
 
     def authenticate(self, request):
@@ -54,6 +56,14 @@ class APIKeyAuthentication(authentication.BaseAuthentication):
 
         # Validate the API token
         api_token = self.validate_api_token(token)
+        # Mirror onto the underlying Django HttpRequest immediately after validation so even
+        # policy-rejected MCP/OAuth calls remain properly attributed in APITokenLogMiddleware.
+        request.api_token = api_token
+        raw_request = getattr(request, "_request", None)
+        if raw_request is not None:
+            raw_request.api_token = api_token
+            raw_request.api_auth_user_id = api_token.user_id
+
         # The instance administrator can switch MCP off for everybody: neither the MCP server nor MCP tokens work then.
         if is_mcp_request(request, api_token):
             policy = get_mcp_policy()
@@ -61,6 +71,4 @@ class APIKeyAuthentication(authentication.BaseAuthentication):
                 raise AuthenticationFailed("MCP is switched off by the instance administrator.")
             if api_token.source == "oauth" and not policy["allow_oauth"]:
                 raise AuthenticationFailed("OAuth connections are switched off by the instance administrator.")
-        # Keep the token object around for workspace binding, scope checks and rate limits
-        request.api_token = api_token
         return api_token.user, api_token.token

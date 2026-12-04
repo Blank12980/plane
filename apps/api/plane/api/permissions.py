@@ -13,10 +13,11 @@ from rest_framework.permissions import SAFE_METHODS, BasePermission
 
 # Module imports
 from plane.db.models import Workspace
-
+from plane.db.models.api import EXPLICIT_OPT_IN_SCOPES
+from plane.utils.mcp import get_mcp_policy, is_mcp_request
 
 # Maps public API views to the resource whose ``<resource>:write`` scope is needed for
-# unsafe methods. Views can also declare ``token_scope_resource`` themselves.
+# unsafe methods. Views can also declare ``token_scope_resource`` or ``token_scopes`` themselves.
 VIEW_SCOPE_RESOURCES = {
     "IssueListCreateAPIEndpoint": "issues",
     "IssueDetailAPIEndpoint": "issues",
@@ -43,6 +44,14 @@ VIEW_SCOPE_RESOURCES = {
     "IntakeIssueDetailAPIEndpoint": "intake",
 }
 
+# Views whose unsafe operations require an explicit full scope string (not `<resource>:write`).
+VIEW_UNSAFE_SCOPES = {
+    "ProjectListCreateAPIEndpoint": "workspace:admin",
+    "ProjectDetailAPIEndpoint": "workspace:admin",
+    "ProjectArchiveUnarchiveAPIEndpoint": "workspace:admin",
+    "WorkspaceInvitationsViewset": "workspace:admin",
+}
+
 # Deleting a work item itself is a separate, explicit scope.
 DELETE_SCOPES = {
     "IssueDetailAPIEndpoint": "issues:delete",
@@ -66,9 +75,12 @@ def required_scope(request, view):
     if request.method == "DELETE" and name in DELETE_SCOPES:
         return DELETE_SCOPES[name]
 
+    if name in VIEW_UNSAFE_SCOPES:
+        return VIEW_UNSAFE_SCOPES[name]
+
     resource = getattr(view, "token_scope_resource", None) or VIEW_SCOPE_RESOURCES.get(name)
     if resource is None:
-        # Projects, states, members, invites, stickies... stay with unscoped (legacy) tokens.
+        # States, members, stickies... stay with unscoped (legacy) tokens unless explicitly mapped.
         return None
     return f"{resource}:write"
 
@@ -95,16 +107,37 @@ class TokenWorkspacePermission(BasePermission):
 
 
 class TokenScopePermission(BasePermission):
-    """Restricts scoped tokens to the operations their scopes allow."""
+    """Restricts scoped tokens (and enforces explicit opt-in scopes even on legacy unscoped tokens)."""
 
     message = "This API token does not have the required scope for this operation."
 
     def has_permission(self, request, view):
         api_token = get_request_token(request)
-        if api_token is None or not api_token.scopes:
+        if api_token is None:
             return True
 
         scope = required_scope(request, view)
+
+        # Enforce God Mode allowed_scopes for OAuth tokens and for high-privilege instance:admin via MCP,
+        # so removing a scope in God Mode immediately takes effect without breaking CLI admin-issued tokens.
+        if scope is not None and is_mcp_request(request, api_token):
+            if api_token.source == "oauth" or scope in EXPLICIT_OPT_IN_SCOPES:
+                policy = get_mcp_policy()
+                if scope not in policy.get("allowed_scopes", []):
+                    self.message = f"The '{scope}' scope is disabled by the instance MCP policy."
+                    return False
+
+        # High-privilege opt-in scopes (e.g. instance:admin) ALWAYS require explicit scope grant,
+        # even when the token is a legacy unscoped token (scopes == []).
+        if scope in EXPLICIT_OPT_IN_SCOPES:
+            if not api_token.has_scope(scope):
+                self.message = f"This API token must explicitly include the '{scope}' scope."
+                return False
+            return True
+
+        if not api_token.scopes:
+            return True
+
         if scope is None:
             self.message = "This operation is not available for scoped API tokens."
             return False

@@ -305,16 +305,34 @@ class Account(TimeAuditModel):
 
 @receiver(post_save, sender=User)
 def create_user_notification(sender, instance, created, **kwargs):
-    # create preferences
+    # create preferences honoring instance defaults (email ON, telegram OFF by default)
     if created and not instance.is_bot:
-        # Module imports
+        from django.db import transaction
         from plane.db.models import UserNotificationPreference
 
-        UserNotificationPreference.objects.create(
+        email_enabled = True
+        telegram_enabled = False
+        try:
+            # Use a savepoint so a missing license table before migrations never aborts an outer transaction
+            with transaction.atomic():
+                from plane.license.models import EmailNotificationSettings, TelegramSettings
+
+                email_enabled = EmailNotificationSettings.load().default_user_enabled
+                telegram_enabled = TelegramSettings.load().default_user_enabled
+        except Exception:
+            pass
+
+        UserNotificationPreference.objects.get_or_create(
             user=instance,
-            property_change=True,
-            state_change=True,
-            comment=True,
-            mention=True,
-            issue_completed=True,
+            workspace=None,
+            project=None,
+            defaults={
+                "property_change": True,
+                "state_change": True,
+                "comment": True,
+                "mention": True,
+                "issue_completed": True,
+                "email_enabled": email_enabled,
+                "telegram_enabled": telegram_enabled,
+            },
         )

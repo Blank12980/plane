@@ -55,6 +55,7 @@ class InstanceEndpoint(BaseAPIView):
             GITHUB_APP_NAME,
             IS_GITLAB_ENABLED,
             IS_GITEA_ENABLED,
+            ENABLE_SMTP,
             EMAIL_HOST,
             ENABLE_MAGIC_LINK_LOGIN,
             ENABLE_EMAIL_PASSWORD,
@@ -94,6 +95,10 @@ class InstanceEndpoint(BaseAPIView):
                 {
                     "key": "IS_GITEA_ENABLED",
                     "default": os.environ.get("IS_GITEA_ENABLED", "0"),
+                },
+                {
+                    "key": "ENABLE_SMTP",
+                    "default": os.environ.get("ENABLE_SMTP", "0"),
                 },
                 {"key": "EMAIL_HOST", "default": os.environ.get("EMAIL_HOST", "")},
                 {
@@ -167,7 +172,25 @@ class InstanceEndpoint(BaseAPIView):
         data["file_size_limit"] = float(os.environ.get("FILE_SIZE_LIMIT", 5242880))
 
         # is smtp configured
-        data["is_smtp_configured"] = bool(EMAIL_HOST)
+        smtp_configured = str(ENABLE_SMTP) == "1" and bool((EMAIL_HOST or "").strip())
+        data["is_smtp_configured"] = smtp_configured
+
+        # Notification channels availability (non-secret flags only)
+        try:
+            from plane.notifications.email_service import get_email_notification_policy
+            from plane.notifications.telegram_service import get_telegram_policy
+
+            email_notif = get_email_notification_policy()
+            tg_policy = get_telegram_policy()
+            data["is_email_notifications_enabled"] = bool(email_notif.get("active"))
+            data["is_telegram_enabled"] = bool(tg_policy.get("active"))
+            data["telegram_bot_username"] = tg_policy.get("bot_username", "") if tg_policy.get("active") else ""
+            data["telegram_allow_user_linking"] = bool(tg_policy.get("allow_user_linking"))
+        except Exception:
+            data["is_email_notifications_enabled"] = smtp_configured
+            data["is_telegram_enabled"] = False
+            data["telegram_bot_username"] = ""
+            data["telegram_allow_user_linking"] = False
 
         # Intercom settings
         data["is_intercom_enabled"] = IS_INTERCOM_ENABLED == "1"

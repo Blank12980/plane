@@ -7,29 +7,40 @@ import json
 import uuid
 from uuid import UUID
 
+# Django imports
+from django.db.models import Subquery
+from django.utils import timezone
+
+# Third Party imports
+from bs4 import BeautifulSoup
+from celery import shared_task
 
 # Module imports
 from plane.db.models import (
+    EmailNotificationLog,
+    Issue,
+    IssueActivity,
+    IssueAssignee,
+    IssueComment,
     IssueMention,
     IssueSubscriber,
-    Project,
-    User,
-    IssueAssignee,
-    Issue,
-    State,
-    EmailNotificationLog,
     Notification,
-    IssueComment,
-    IssueActivity,
-    UserNotificationPreference,
+    Project,
     ProjectMember,
+    TelegramNotificationLog,
+    User,
+    UserTelegramLink,
     WorkspaceMember,
 )
-from django.db.models import Subquery
-
-# Third Party imports
-from celery import shared_task
-from bs4 import BeautifulSoup
+from plane.notifications.dispatcher import (
+    build_issue_payload,
+    classify_issue_activity_event,
+    flush_immediate_notifications,
+    route_issue_notification_for_recipient,
+)
+from plane.notifications.email_service import get_email_notification_policy
+from plane.notifications.telegram_service import get_telegram_policy
+from plane.utils.exception_logger import log_exception
 
 
 # =========== Issue Description Html Parsing and notification Functions ======================
@@ -52,43 +63,21 @@ def update_mentions_for_issue(issue, project, new_mentions, removed_mention):
 
 
 def get_new_mentions(requested_instance, current_instance):
-    # requested_data is the newer instance of the current issue
-    # current_instance is the older instance of the current issue, saved in the database
-
-    # extract mentions from both the instance of data
     mentions_older = extract_mentions(current_instance)
-
     mentions_newer = extract_mentions(requested_instance)
-
-    # Getting Set Difference from mentions_newer
-    new_mentions = [mention for mention in mentions_newer if mention not in mentions_older]
-
-    return new_mentions
+    return [mention for mention in mentions_newer if mention not in mentions_older]
 
 
-# Get Removed Mention
 def get_removed_mentions(requested_instance, current_instance):
-    # requested_data is the newer instance of the current issue
-    # current_instance is the older instance of the current issue, saved in the database
-
-    # extract mentions from both the instance of data
     mentions_older = extract_mentions(current_instance)
     mentions_newer = extract_mentions(requested_instance)
-
-    # Getting Set Difference from mentions_newer
-    removed_mentions = [mention for mention in mentions_older if mention not in mentions_newer]
-
-    return removed_mentions
+    return [mention for mention in mentions_older if mention not in mentions_newer]
 
 
-# Adds mentions as subscribers
 def extract_mentions_as_subscribers(project_id, issue_id, mentions):
-    # mentions is an array of User IDs representing the FILTERED set of mentioned users
-
     bulk_mention_subscribers = []
 
     for mention_id in mentions:
-        # If the particular mention has not already been subscribed to the issue, he must be sent the mentioned notification # noqa: E501
         if (
             not IssueSubscriber.objects.filter(
                 issue_id=issue_id, subscriber_id=mention_id, project_id=project_id
@@ -112,33 +101,45 @@ def extract_mentions_as_subscribers(project_id, issue_id, mentions):
     return bulk_mention_subscribers
 
 
-# Parse Issue Description & extracts mentions
+def _parse_valid_uuids(raw_values) -> list[str]:
+    cleaned = []
+    seen = set()
+    for val in raw_values:
+        try:
+            normalized = str(UUID(str(val)))
+        except (ValueError, TypeError):
+            continue
+        if normalized not in seen:
+            seen.add(normalized)
+            cleaned.append(normalized)
+    return cleaned
+
+
 def extract_mentions(issue_instance):
     try:
-        # issue_instance has to be a dictionary passed, containing the description_html and other set of activity data. # noqa: E501
-        mentions = []
-        # Convert string to dictionary
         data = json.loads(issue_instance)
         html = data.get("description_html")
+        if not html:
+            return []
         soup = BeautifulSoup(html, "html.parser")
         mention_tags = soup.find_all("mention-component", attrs={"entity_name": "user_mention"})
-
-        mentions = [mention_tag["entity_identifier"] for mention_tag in mention_tags]
-
-        return list(set(mentions))
+        raw = [mention_tag.get("entity_identifier") for mention_tag in mention_tags if mention_tag.get("entity_identifier")]
+        return _parse_valid_uuids(raw)
     except Exception:
         return []
 
 
 # =========== Comment Parsing and notification Functions ======================
+
+
 def extract_comment_mentions(comment_value):
     try:
-        mentions = []
+        if not comment_value:
+            return []
         soup = BeautifulSoup(comment_value, "html.parser")
         mentions_tags = soup.find_all("mention-component", attrs={"entity_name": "user_mention"})
-        for mention_tag in mentions_tags:
-            mentions.append(mention_tag["entity_identifier"])
-        return list(set(mentions))
+        raw = [tag.get("entity_identifier") for tag in mentions_tags if tag.get("entity_identifier")]
+        return _parse_valid_uuids(raw)
     except Exception:
         return []
 
@@ -149,10 +150,7 @@ def get_new_comment_mentions(new_value, old_value):
         return mentions_newer
 
     mentions_older = extract_comment_mentions(old_value)
-    # Getting Set Difference from mentions_newer
-    new_mentions = [mention for mention in mentions_newer if mention not in mentions_older]
-
-    return new_mentions
+    return [mention for mention in mentions_newer if mention not in mentions_older]
 
 
 def create_mention_notification(project, notification_comment, issue, actor_id, mention_id, issue_id, activity):
@@ -171,8 +169,8 @@ def create_mention_notification(project, notification_comment, issue, actor_id, 
                 "name": str(issue.name),
                 "identifier": str(issue.project.identifier),
                 "sequence_id": issue.sequence_id,
-                "state_name": issue.state.name,
-                "state_group": issue.state.group,
+                "state_name": issue.state.name if issue.state_id else "",
+                "state_group": issue.state.group if issue.state_id else "",
             },
             "issue_activity": {
                 "id": str(activity.get("id")),
@@ -188,6 +186,23 @@ def create_mention_notification(project, notification_comment, issue, actor_id, 
     )
 
 
+IGNORED_NOTIFICATION_TYPES = {
+    "cycle.activity.created",
+    "cycle.activity.deleted",
+    "module.activity.created",
+    "module.activity.deleted",
+    "issue_reaction.activity.created",
+    "issue_reaction.activity.deleted",
+    "comment_reaction.activity.created",
+    "comment_reaction.activity.deleted",
+    "issue_vote.activity.created",
+    "issue_vote.activity.deleted",
+    "issue_draft.activity.created",
+    "issue_draft.activity.updated",
+    "issue_draft.activity.deleted",
+}
+
+
 @shared_task
 def notifications(
     type,
@@ -201,501 +216,443 @@ def notifications(
 ):
     try:
         issue_activities_created = (
-            json.loads(issue_activities_created) if issue_activities_created is not None else None
+            json.loads(issue_activities_created) if issue_activities_created is not None else []
         )
-        if type not in [
-            "cycle.activity.created",
-            "cycle.activity.deleted",
-            "module.activity.created",
-            "module.activity.deleted",
-            "issue_reaction.activity.created",
-            "issue_reaction.activity.deleted",
-            "comment_reaction.activity.created",
-            "comment_reaction.activity.deleted",
-            "issue_vote.activity.created",
-            "issue_vote.activity.deleted",
-            "issue_draft.activity.created",
-            "issue_draft.activity.updated",
-            "issue_draft.activity.deleted",
-        ]:
-            # Create Notifications
-            bulk_notifications = []
-            bulk_email_logs = []
+        if type in IGNORED_NOTIFICATION_TYPES:
+            return
 
-            """
-            Mention Tasks
-            1. Perform Diffing and Extract the mentions, that mention notification needs to be sent
-            2. From the latest set of mentions, extract the users which are not a subscribers & make them subscribers
-            """
+        bulk_notifications = []
+        bulk_email_logs = []
+        immediate_email_logs = []
+        bulk_telegram_logs = []
+        immediate_telegram_logs = []
 
-            project = Project.objects.get(pk=project_id)
-            workspace_members = WorkspaceMember.objects.filter(
-                workspace_id=project.workspace_id,
-                is_active=True,
-                role__gte=5,
-                member__is_active=True,
-            ).values("member_id")
-            # Stale project memberships must not send private comments to clients or departed users.
-            project_members = ProjectMember.objects.filter(
+        project = Project.objects.select_related("workspace").get(pk=project_id)
+        workspace_members = WorkspaceMember.objects.filter(
+            workspace_id=project.workspace_id,
+            is_active=True,
+            role__gte=5,
+            member__is_active=True,
+        ).values("member_id")
+        # Stale project memberships must not send private comments to clients or departed users.
+        project_members = list(
+            ProjectMember.objects.filter(
                 project_id=project_id,
                 is_active=True,
                 member_id__in=workspace_members,
             ).values_list("member_id", flat=True)
+        )
+        project_member_id_strs = {str(member) for member in project_members}
 
-            # Get new mentions from the newer instance
-            new_mentions = get_new_mentions(requested_instance=requested_data, current_instance=current_instance)
-            new_mentions = list(set(new_mentions) & {str(member) for member in project_members})
-            removed_mention = get_removed_mentions(requested_instance=requested_data, current_instance=current_instance)
+        new_mentions = get_new_mentions(requested_instance=requested_data, current_instance=current_instance)
+        new_mentions = list(set(new_mentions) & project_member_id_strs)
+        removed_mention = get_removed_mentions(requested_instance=requested_data, current_instance=current_instance)
 
-            comment_mentions = []
-            all_comment_mentions = []
+        comment_mentions = []
+        all_comment_mentions = []
 
-            # Get New Subscribers from the mentions of the newer instance
-            requested_mentions = extract_mentions(issue_instance=requested_data)
-            mention_subscribers = extract_mentions_as_subscribers(
-                project_id=project_id, issue_id=issue_id, mentions=requested_mentions
+        requested_mentions = extract_mentions(issue_instance=requested_data)
+        mention_subscribers = extract_mentions_as_subscribers(
+            project_id=project_id, issue_id=issue_id, mentions=requested_mentions
+        )
+
+        newly_assigned_ids = set()
+        for issue_activity in issue_activities_created:
+            issue_comment = issue_activity.get("issue_comment")
+            issue_comment_new_value = issue_activity.get("new_value")
+            issue_comment_old_value = issue_activity.get("old_value")
+            if issue_comment is not None:
+                all_comment_mentions = all_comment_mentions + extract_comment_mentions(issue_comment_new_value)
+                new_comment_mentions = get_new_comment_mentions(
+                    old_value=issue_comment_old_value,
+                    new_value=issue_comment_new_value,
+                )
+                for m in new_comment_mentions:
+                    if str(m) in project_member_id_strs and m not in comment_mentions:
+                        comment_mentions.append(m)
+            if issue_activity.get("field") == "assignees" and issue_activity.get("new_identifier"):
+                new_assignee = str(issue_activity.get("new_identifier"))
+                if new_assignee in project_member_id_strs and new_assignee != str(actor_id):
+                    newly_assigned_ids.add(UUID(new_assignee))
+
+        comment_mention_subscribers = extract_mentions_as_subscribers(
+            project_id=project_id, issue_id=issue_id, mentions=all_comment_mentions
+        )
+
+        excluded_from_sub = list(set(new_mentions + comment_mentions + [str(actor_id)]))
+        issue_subscribers = list(
+            IssueSubscriber.objects.filter(
+                project_id=project_id,
+                issue_id=issue_id,
+                subscriber_id__in=project_members,
             )
+            .exclude(subscriber_id__in=excluded_from_sub)
+            .values_list("subscriber", flat=True)
+        )
 
-            for issue_activity in issue_activities_created:
-                issue_comment = issue_activity.get("issue_comment")
-                issue_comment_new_value = issue_activity.get("new_value")
-                issue_comment_old_value = issue_activity.get("old_value")
-                if issue_comment is not None:
-                    # TODO: Maybe save the comment mentions, so that in future, we can filter out the issues based on comment mentions as well.
+        # Ensure newly assigned users receive notifications even before they explicitly subscribe
+        for assignee_uuid in newly_assigned_ids:
+            if str(assignee_uuid) not in excluded_from_sub and assignee_uuid not in issue_subscribers:
+                issue_subscribers.append(assignee_uuid)
 
-                    all_comment_mentions = all_comment_mentions + extract_comment_mentions(issue_comment_new_value)
-
-                    new_comment_mentions = get_new_comment_mentions(
-                        old_value=issue_comment_old_value,
-                        new_value=issue_comment_new_value,
-                    )
-                    comment_mentions = comment_mentions + new_comment_mentions
-                    comment_mentions = [
-                        mention for mention in comment_mentions if UUID(mention) in set(project_members)
-                    ]
-
-            comment_mention_subscribers = extract_mentions_as_subscribers(
-                project_id=project_id, issue_id=issue_id, mentions=all_comment_mentions
-            )
-            """
-            We will not send subscription activity notification to the below mentioned user sets
-            - Those who have been newly mentioned in the issue description, we will send mention notification to them.
-            - When the activity is a comment_created and there exist a mention in the comment, 
-              then we have to send the "mention_in_comment" notification
-            - When the activity is a comment_updated and there exist a mention change, 
-              then also we have to send the "mention_in_comment" notification
-            """
-
-            # ---------------------------------------------------------------------------------------------------------
-            issue_subscribers = list(
-                IssueSubscriber.objects.filter(
-                    project_id=project_id,
+        # A reply also reaches the parent author, even if they are no longer subscribed.
+        if type == "comment.activity.created":
+            comment_data = json.loads(requested_data) if isinstance(requested_data, str) else requested_data
+            parent_id = (comment_data or {}).get("parent")
+            parent_actor = (
+                IssueComment.objects.filter(
+                    pk=parent_id,
                     issue_id=issue_id,
-                    subscriber__in=Subquery(project_members),
+                    project_id=project_id,
+                    actor_id__in=project_members,
                 )
-                .exclude(subscriber_id__in=list(new_mentions + comment_mentions + [actor_id]))
-                .values_list("subscriber", flat=True)
+                .values_list("actor_id", flat=True)
+                .first()
+                if parent_id
+                else None
             )
+            if parent_actor and str(parent_actor) not in excluded_from_sub:
+                issue_subscribers = list(set(issue_subscribers) | {parent_actor})
 
-            # A reply also reaches the parent author, even if they are no longer subscribed.
-            if type == "comment.activity.created":
-                comment_data = json.loads(requested_data) if isinstance(requested_data, str) else requested_data
-                parent_id = (comment_data or {}).get("parent")
-                parent_actor = (
-                    IssueComment.objects.filter(
-                        pk=parent_id,
-                        issue_id=issue_id,
-                        project_id=project_id,
-                        actor_id__in=project_members,
-                    )
-                    .values_list("actor_id", flat=True)
-                    .first()
-                    if parent_id
-                    else None
+        issue = Issue.objects.select_related("project__workspace", "state").filter(pk=issue_id).first()
+        if issue is None:
+            return
+
+        if subscriber:
+            try:
+                IssueSubscriber.objects.get_or_create(
+                    project_id=project_id, issue_id=issue_id, subscriber_id=actor_id
                 )
-                if parent_actor and str(parent_actor) not in new_mentions + comment_mentions + [str(actor_id)]:
-                    issue_subscribers = list(set(issue_subscribers) | {parent_actor})
+            except Exception:
+                pass
 
-            issue = Issue.objects.filter(pk=issue_id).first()
-
-            if subscriber:
-                # add the user to issue subscriber
-                try:
-                    _ = IssueSubscriber.objects.get_or_create(
-                        project_id=project_id, issue_id=issue_id, subscriber_id=actor_id
-                    )
-                except Exception:
-                    pass
-
-            issue_assignees = IssueAssignee.objects.filter(
+        issue_assignees = set(
+            IssueAssignee.objects.filter(
                 issue_id=issue_id,
                 project_id=project_id,
-                assignee__in=Subquery(project_members),
+                assignee_id__in=project_members,
             ).values_list("assignee", flat=True)
+        )
 
-            issue_subscribers = list(set(issue_subscribers) - {uuid.UUID(actor_id)})
+        actor_uuid = uuid.UUID(str(actor_id))
+        issue_subscribers = list(set(issue_subscribers) - {actor_uuid})
 
-            for subscriber in issue_subscribers:
-                if issue.created_by_id and issue.created_by_id == subscriber:
-                    sender = "in_app:issue_activities:created"
-                elif subscriber in issue_assignees and issue.created_by_id not in issue_assignees:
-                    sender = "in_app:issue_activities:assigned"
-                else:
-                    sender = "in_app:issue_activities:subscribed"
+        actor = User.objects.filter(pk=actor_id).first()
+        actor_name = (actor.display_name or actor.first_name or actor.email) if actor else ""
 
-                preference, _ = UserNotificationPreference.objects.get_or_create(user_id=subscriber)
+        # Preload instance policies, recipient timezones, and active Telegram links once per task
+        email_policy = get_email_notification_policy()
+        telegram_policy = get_telegram_policy()
 
-                for issue_activity in issue_activities_created:
-                    # If activity done in blocking then blocked by email should not go
-                    if issue_activity.get("issue_detail").get("id") != issue_id:
-                        continue
+        all_recipient_ids = (
+            set(issue_subscribers)
+            | {UUID(m) for m in comment_mentions if str(m) != str(actor_id)}
+            | {UUID(m) for m in new_mentions if str(m) != str(actor_id)}
+        )
+        user_timezones = {
+            str(uid): (tz or "UTC")
+            for uid, tz in User.objects.filter(pk__in=all_recipient_ids).values_list("id", "user_timezone")
+        }
+        linked_telegram_user_ids = (
+            {
+                str(uid)
+                for uid in UserTelegramLink.objects.filter(
+                    user_id__in=all_recipient_ids, is_active=True
+                ).values_list("user_id", flat=True)
+            }
+            if telegram_policy.get("active") and all_recipient_ids
+            else set()
+        )
 
-                    # Do not send notification for description update
-                    if issue_activity.get("field") == "description":
-                        continue
+        # Preload any referenced comments
+        comment_ids = [
+            act.get("issue_comment") for act in issue_activities_created if act.get("issue_comment")
+        ]
+        comments_by_id = (
+            {
+                str(c.id): c
+                for c in IssueComment.objects.filter(
+                    id__in=comment_ids,
+                    issue_id=issue_id,
+                    project_id=project_id,
+                    workspace_id=project.workspace_id,
+                )
+            }
+            if comment_ids
+            else {}
+        )
 
-                    # Check if the value should be sent or not
-                    send_email = False
-                    if issue_activity.get("field") == "state" and preference.state_change:
-                        send_email = True
-                    elif (
-                        issue_activity.get("field") == "state"
-                        and preference.issue_completed
-                        and State.objects.filter(
-                            project_id=project_id,
-                            pk=issue_activity.get("new_identifier"),
-                            group="completed",
-                        ).exists()
-                    ):
-                        send_email = True
-                    elif issue_activity.get("field") == "comment" and preference.comment:
-                        send_email = True
-                    elif preference.property_change:
-                        send_email = True
-                    else:
-                        send_email = False
+        for subscriber_id in issue_subscribers:
+            if issue.created_by_id and issue.created_by_id == subscriber_id:
+                sender = "in_app:issue_activities:created"
+                relation = "created"
+            elif subscriber_id in issue_assignees and issue.created_by_id not in issue_assignees:
+                sender = "in_app:issue_activities:assigned"
+                relation = "assigned"
+            elif subscriber_id in issue_assignees:
+                sender = "in_app:issue_activities:assigned"
+                relation = "assigned"
+            else:
+                sender = "in_app:issue_activities:subscribed"
+                relation = "subscribed"
 
-                    # If activity is of issue comment fetch the comment
-                    issue_comment = (
-                        IssueComment.objects.filter(
-                            id=issue_activity.get("issue_comment"),
-                            issue_id=issue_id,
-                            project_id=project_id,
-                            workspace_id=project.workspace_id,
-                        ).first()
-                        if issue_activity.get("issue_comment")
-                        else None
-                    )
+            for issue_activity in issue_activities_created:
+                issue_detail = issue_activity.get("issue_detail") or {}
+                if str(issue_detail.get("id")) != str(issue_id):
+                    continue
 
-                    # Create in app notification
-                    bulk_notifications.append(
-                        Notification(
-                            workspace=project.workspace,
-                            sender=sender,
-                            triggered_by_id=actor_id,
-                            receiver_id=subscriber,
-                            entity_identifier=issue_id,
-                            entity_name="issue",
-                            project=project,
-                            title=issue_activity.get("comment"),
-                            data={
-                                "issue": {
-                                    "id": str(issue_id),
-                                    "name": str(issue.name),
-                                    "identifier": str(issue.project.identifier),
-                                    "sequence_id": issue.sequence_id,
-                                    "state_name": issue.state.name,
-                                    "state_group": issue.state.group,
-                                },
-                                "issue_activity": {
-                                    "id": str(issue_activity.get("id")),
-                                    "verb": str(issue_activity.get("verb")),
-                                    "field": str(issue_activity.get("field")),
-                                    "actor": str(issue_activity.get("actor_id")),
-                                    "new_value": str(issue_activity.get("new_value")),
-                                    "old_value": str(issue_activity.get("old_value")),
-                                    "issue_comment": str(
-                                        issue_comment.comment_stripped if issue_comment is not None else ""
-                                    ),
-                                    "old_identifier": (
-                                        str(issue_activity.get("old_identifier"))
-                                        if issue_activity.get("old_identifier")
-                                        else None
-                                    ),
-                                    "new_identifier": (
-                                        str(issue_activity.get("new_identifier"))
-                                        if issue_activity.get("new_identifier")
-                                        else None
-                                    ),
-                                },
+                if issue_activity.get("field") == "description":
+                    continue
+
+                issue_comment = comments_by_id.get(str(issue_activity.get("issue_comment"))) if issue_activity.get("issue_comment") else None
+                comment_stripped = issue_comment.comment_stripped if issue_comment is not None else ""
+
+                event_type, is_completed_state = classify_issue_activity_event(
+                    field=issue_activity.get("field"),
+                    new_identifier=issue_activity.get("new_identifier"),
+                    project_id=project_id,
+                    recipient_id=subscriber_id,
+                    is_mention=False,
+                )
+                effective_relation = "assigned" if event_type == "assigned" else relation
+
+                bulk_notifications.append(
+                    Notification(
+                        workspace=project.workspace,
+                        sender=sender,
+                        triggered_by_id=actor_id,
+                        receiver_id=subscriber_id,
+                        entity_identifier=issue_id,
+                        entity_name="issue",
+                        project=project,
+                        title=issue_activity.get("comment") or "",
+                        data={
+                            "issue": {
+                                "id": str(issue_id),
+                                "name": str(issue.name),
+                                "identifier": str(project.identifier),
+                                "sequence_id": issue.sequence_id,
+                                "state_name": issue.state.name if issue.state_id else "",
+                                "state_group": issue.state.group if issue.state_id else "",
                             },
-                        )
+                            "issue_activity": {
+                                "id": str(issue_activity.get("id")),
+                                "verb": str(issue_activity.get("verb")),
+                                "field": str(issue_activity.get("field")),
+                                "actor": str(issue_activity.get("actor_id")),
+                                "new_value": str(issue_activity.get("new_value")),
+                                "old_value": str(issue_activity.get("old_value")),
+                                "issue_comment": str(comment_stripped),
+                                "old_identifier": (
+                                    str(issue_activity.get("old_identifier"))
+                                    if issue_activity.get("old_identifier")
+                                    else None
+                                ),
+                                "new_identifier": (
+                                    str(issue_activity.get("new_identifier"))
+                                    if issue_activity.get("new_identifier")
+                                    else None
+                                ),
+                            },
+                        },
                     )
-                    # Create email notification
-                    if send_email:
-                        bulk_email_logs.append(
-                            EmailNotificationLog(
-                                triggered_by_id=actor_id,
-                                receiver_id=subscriber,
-                                entity_identifier=issue_id,
-                                entity_name="issue",
-                                data={
-                                    "issue": {
-                                        "id": str(issue_id),
-                                        "name": str(issue.name),
-                                        "identifier": str(issue.project.identifier),
-                                        "project_id": str(issue.project.id),
-                                        "workspace_slug": str(issue.project.workspace.slug),
-                                        "sequence_id": issue.sequence_id,
-                                        "state_name": issue.state.name,
-                                        "state_group": issue.state.group,
-                                    },
-                                    "issue_activity": {
-                                        "id": str(issue_activity.get("id")),
-                                        "verb": str(issue_activity.get("verb")),
-                                        "field": str(issue_activity.get("field")),
-                                        "actor": str(issue_activity.get("actor_id")),
-                                        "new_value": str(issue_activity.get("new_value")),
-                                        "old_value": str(issue_activity.get("old_value")),
-                                        "issue_comment": str(
-                                            issue_comment.comment_stripped if issue_comment is not None else ""
-                                        ),
-                                        "old_identifier": (
-                                            str(issue_activity.get("old_identifier"))
-                                            if issue_activity.get("old_identifier")
-                                            else None
-                                        ),
-                                        "new_identifier": (
-                                            str(issue_activity.get("new_identifier"))
-                                            if issue_activity.get("new_identifier")
-                                            else None
-                                        ),
-                                        "activity_time": issue_activity.get("created_at"),
-                                    },
-                                },
-                            )
-                        )
+                )
 
-            # -------------------------------------------------------------------------------------------------------- #
+                payload = build_issue_payload(
+                    issue=issue,
+                    project=project,
+                    activity=issue_activity,
+                    actor_name=actor_name,
+                    comment_stripped=comment_stripped,
+                    event_type=event_type,
+                )
+                route_issue_notification_for_recipient(
+                    recipient_id=subscriber_id,
+                    actor_id=actor_id,
+                    issue=issue,
+                    project=project,
+                    event_type=event_type,
+                    is_completed_state=is_completed_state,
+                    relation=effective_relation,
+                    payload=payload,
+                    email_policy=email_policy,
+                    telegram_policy=telegram_policy,
+                    linked_telegram_user_ids=linked_telegram_user_ids,
+                    user_timezones=user_timezones,
+                    email_logs_out=bulk_email_logs,
+                    immediate_email_logs_out=immediate_email_logs,
+                    telegram_logs_out=bulk_telegram_logs,
+                    immediate_telegram_logs_out=immediate_telegram_logs,
+                )
 
-            # Add Mentioned as Issue Subscribers
-            IssueSubscriber.objects.bulk_create(
-                mention_subscribers + comment_mention_subscribers,
-                batch_size=100,
-                ignore_conflicts=True,
-            )
+        # Add Mentioned as Issue Subscribers
+        IssueSubscriber.objects.bulk_create(
+            mention_subscribers + comment_mention_subscribers,
+            batch_size=100,
+            ignore_conflicts=True,
+        )
 
-            last_activity = IssueActivity.objects.filter(issue_id=issue_id).order_by("-created_at").first()
+        last_activity = IssueActivity.objects.filter(issue_id=issue_id).order_by("-created_at").first()
 
-            actor = User.objects.get(pk=actor_id)
+        # Comment mentions
+        for mention_id in comment_mentions:
+            if str(mention_id) == str(actor_id):
+                continue
+            for issue_activity in issue_activities_created:
+                issue_comment = comments_by_id.get(str(issue_activity.get("issue_comment"))) if issue_activity.get("issue_comment") else None
+                comment_stripped = issue_comment.comment_stripped if issue_comment is not None else ""
+                notification = create_mention_notification(
+                    project=project,
+                    issue=issue,
+                    notification_comment=f"{actor_name} has mentioned you in a comment in issue {issue.name}",
+                    actor_id=actor_id,
+                    mention_id=mention_id,
+                    issue_id=issue_id,
+                    activity=issue_activity,
+                )
+                bulk_notifications.append(notification)
 
-            for mention_id in comment_mentions:
-                if mention_id != actor_id:
-                    preference = UserNotificationPreference.objects.get(user_id=mention_id)
-                    for issue_activity in issue_activities_created:
-                        notification = create_mention_notification(
+                payload = build_issue_payload(
+                    issue=issue,
+                    project=project,
+                    activity=issue_activity,
+                    actor_name=actor_name,
+                    comment_stripped=comment_stripped,
+                    event_type="mention",
+                    field_override="mention",
+                )
+                route_issue_notification_for_recipient(
+                    recipient_id=mention_id,
+                    actor_id=actor_id,
+                    issue=issue,
+                    project=project,
+                    event_type="mention",
+                    is_completed_state=False,
+                    relation="mentioned",
+                    payload=payload,
+                    email_policy=email_policy,
+                    telegram_policy=telegram_policy,
+                    linked_telegram_user_ids=linked_telegram_user_ids,
+                    user_timezones=user_timezones,
+                    email_logs_out=bulk_email_logs,
+                    immediate_email_logs_out=immediate_email_logs,
+                    telegram_logs_out=bulk_telegram_logs,
+                    immediate_telegram_logs_out=immediate_telegram_logs,
+                )
+
+        # Description mentions (fixed receiver_id=mention_id & safe activity dict)
+        for mention_id in new_mentions:
+            if str(mention_id) == str(actor_id):
+                continue
+            if (
+                last_activity is not None
+                and last_activity.field == "description"
+                and str(actor_id) == str(last_activity.actor_id)
+            ):
+                desc_activity = {
+                    "id": str(last_activity.id),
+                    "verb": str(last_activity.verb),
+                    "field": "description",
+                    "actor_id": str(last_activity.actor_id),
+                    "new_value": str(last_activity.new_value or ""),
+                    "old_value": str(last_activity.old_value or ""),
+                    "old_identifier": str(last_activity.old_identifier) if last_activity.old_identifier else None,
+                    "new_identifier": str(last_activity.new_identifier) if last_activity.new_identifier else None,
+                    "created_at": last_activity.created_at.isoformat(),
+                }
+                bulk_notifications.append(
+                    create_mention_notification(
+                        project=project,
+                        issue=issue,
+                        notification_comment=f"You have been mentioned in the issue {issue.name}",
+                        actor_id=actor_id,
+                        mention_id=mention_id,
+                        issue_id=issue_id,
+                        activity=desc_activity,
+                    )
+                )
+                payload = build_issue_payload(
+                    issue=issue,
+                    project=project,
+                    activity=desc_activity,
+                    actor_name=actor_name,
+                    event_type="mention",
+                    field_override="mention",
+                )
+                route_issue_notification_for_recipient(
+                    recipient_id=mention_id,
+                    actor_id=actor_id,
+                    issue=issue,
+                    project=project,
+                    event_type="mention",
+                    is_completed_state=False,
+                    relation="mentioned",
+                    payload=payload,
+                    email_policy=email_policy,
+                    telegram_policy=telegram_policy,
+                    linked_telegram_user_ids=linked_telegram_user_ids,
+                    user_timezones=user_timezones,
+                    email_logs_out=bulk_email_logs,
+                    immediate_email_logs_out=immediate_email_logs,
+                    telegram_logs_out=bulk_telegram_logs,
+                    immediate_telegram_logs_out=immediate_telegram_logs,
+                )
+            else:
+                for issue_activity in issue_activities_created:
+                    bulk_notifications.append(
+                        create_mention_notification(
                             project=project,
                             issue=issue,
-                            notification_comment=f"{actor.display_name} has mentioned you in a comment in issue {issue.name}",  # noqa: E501
+                            notification_comment=f"You have been mentioned in the issue {issue.name}",
                             actor_id=actor_id,
                             mention_id=mention_id,
                             issue_id=issue_id,
                             activity=issue_activity,
                         )
+                    )
+                    payload = build_issue_payload(
+                        issue=issue,
+                        project=project,
+                        activity=issue_activity,
+                        actor_name=actor_name,
+                        event_type="mention",
+                        field_override="mention",
+                    )
+                    route_issue_notification_for_recipient(
+                        recipient_id=mention_id,
+                        actor_id=actor_id,
+                        issue=issue,
+                        project=project,
+                        event_type="mention",
+                        is_completed_state=False,
+                        relation="mentioned",
+                        payload=payload,
+                        email_policy=email_policy,
+                        telegram_policy=telegram_policy,
+                        linked_telegram_user_ids=linked_telegram_user_ids,
+                        user_timezones=user_timezones,
+                        email_logs_out=bulk_email_logs,
+                        immediate_email_logs_out=immediate_email_logs,
+                        telegram_logs_out=bulk_telegram_logs,
+                        immediate_telegram_logs_out=immediate_telegram_logs,
+                    )
 
-                        # check for email notifications
-                        if preference.mention:
-                            bulk_email_logs.append(
-                                EmailNotificationLog(
-                                    triggered_by_id=actor_id,
-                                    receiver_id=mention_id,
-                                    entity_identifier=issue_id,
-                                    entity_name="issue",
-                                    data={
-                                        "issue": {
-                                            "id": str(issue_id),
-                                            "name": str(issue.name),
-                                            "identifier": str(issue.project.identifier),
-                                            "sequence_id": issue.sequence_id,
-                                            "state_name": issue.state.name,
-                                            "state_group": issue.state.group,
-                                            "project_id": str(issue.project.id),
-                                            "workspace_slug": str(issue.project.workspace.slug),
-                                        },
-                                        "issue_activity": {
-                                            "id": str(issue_activity.get("id")),
-                                            "verb": str(issue_activity.get("verb")),
-                                            "field": str("mention"),
-                                            "actor": str(issue_activity.get("actor_id")),
-                                            "new_value": str(issue_activity.get("new_value")),
-                                            "old_value": str(issue_activity.get("old_value")),
-                                            "old_identifier": (
-                                                str(issue_activity.get("old_identifier"))
-                                                if issue_activity.get("old_identifier")
-                                                else None
-                                            ),
-                                            "new_identifier": (
-                                                str(issue_activity.get("new_identifier"))
-                                                if issue_activity.get("new_identifier")
-                                                else None
-                                            ),
-                                            "activity_time": issue_activity.get("created_at"),
-                                        },
-                                    },
-                                )
-                            )
-                        bulk_notifications.append(notification)
+        update_mentions_for_issue(
+            issue=issue,
+            project=project,
+            new_mentions=new_mentions,
+            removed_mention=removed_mention,
+        )
 
-            for mention_id in new_mentions:
-                if mention_id != actor_id:
-                    preference = UserNotificationPreference.objects.get(user_id=mention_id)
-                    if (
-                        last_activity is not None
-                        and last_activity.field == "description"
-                        and actor_id == str(last_activity.actor_id)
-                    ):
-                        bulk_notifications.append(
-                            Notification(
-                                workspace=project.workspace,
-                                sender="in_app:issue_activities:mentioned",
-                                triggered_by_id=actor_id,
-                                receiver_id=mention_id,
-                                entity_identifier=issue_id,
-                                entity_name="issue",
-                                project=project,
-                                message=f"You have been mentioned in the issue {issue.name}",
-                                data={
-                                    "issue": {
-                                        "id": str(issue_id),
-                                        "name": str(issue.name),
-                                        "identifier": str(issue.project.identifier),
-                                        "sequence_id": issue.sequence_id,
-                                        "state_name": issue.state.name,
-                                        "state_group": issue.state.group,
-                                        "project_id": str(issue.project.id),
-                                        "workspace_slug": str(issue.project.workspace.slug),
-                                    },
-                                    "issue_activity": {
-                                        "id": str(last_activity.id),
-                                        "verb": str(last_activity.verb),
-                                        "field": str(last_activity.field),
-                                        "actor": str(last_activity.actor_id),
-                                        "new_value": str(last_activity.new_value),
-                                        "old_value": str(last_activity.old_value),
-                                        "old_identifier": (
-                                            str(issue_activity.get("old_identifier"))
-                                            if issue_activity.get("old_identifier")
-                                            else None
-                                        ),
-                                        "new_identifier": (
-                                            str(issue_activity.get("new_identifier"))
-                                            if issue_activity.get("new_identifier")
-                                            else None
-                                        ),
-                                    },
-                                },
-                            )
-                        )
-                        if preference.mention:
-                            bulk_email_logs.append(
-                                EmailNotificationLog(
-                                    triggered_by_id=actor_id,
-                                    receiver_id=subscriber,
-                                    entity_identifier=issue_id,
-                                    entity_name="issue",
-                                    data={
-                                        "issue": {
-                                            "id": str(issue_id),
-                                            "name": str(issue.name),
-                                            "identifier": str(issue.project.identifier),
-                                            "sequence_id": issue.sequence_id,
-                                            "state_name": issue.state.name,
-                                            "state_group": issue.state.group,
-                                        },
-                                        "issue_activity": {
-                                            "id": str(last_activity.id),
-                                            "verb": str(last_activity.verb),
-                                            "field": "mention",
-                                            "actor": str(last_activity.actor_id),
-                                            "new_value": str(last_activity.new_value),
-                                            "old_value": str(last_activity.old_value),
-                                            "old_identifier": (
-                                                str(issue_activity.get("old_identifier"))
-                                                if issue_activity.get("old_identifier")
-                                                else None
-                                            ),
-                                            "new_identifier": (
-                                                str(issue_activity.get("new_identifier"))
-                                                if issue_activity.get("new_identifier")
-                                                else None
-                                            ),
-                                            "activity_time": str(last_activity.created_at),
-                                        },
-                                    },
-                                )
-                            )
-                    else:
-                        for issue_activity in issue_activities_created:
-                            notification = create_mention_notification(
-                                project=project,
-                                issue=issue,
-                                notification_comment=f"You have been mentioned in the issue {issue.name}",
-                                actor_id=actor_id,
-                                mention_id=mention_id,
-                                issue_id=issue_id,
-                                activity=issue_activity,
-                            )
-                            if preference.mention:
-                                bulk_email_logs.append(
-                                    EmailNotificationLog(
-                                        triggered_by_id=actor_id,
-                                        receiver_id=subscriber,
-                                        entity_identifier=issue_id,
-                                        entity_name="issue",
-                                        data={
-                                            "issue": {
-                                                "id": str(issue_id),
-                                                "name": str(issue.name),
-                                                "identifier": str(issue.project.identifier),
-                                                "sequence_id": issue.sequence_id,
-                                                "state_name": issue.state.name,
-                                                "state_group": issue.state.group,
-                                            },
-                                            "issue_activity": {
-                                                "id": str(issue_activity.get("id")),
-                                                "verb": str(issue_activity.get("verb")),
-                                                "field": str("mention"),
-                                                "actor": str(issue_activity.get("actor_id")),
-                                                "new_value": str(issue_activity.get("new_value")),
-                                                "old_value": str(issue_activity.get("old_value")),
-                                                "old_identifier": (
-                                                    str(issue_activity.get("old_identifier"))
-                                                    if issue_activity.get("old_identifier")
-                                                    else None
-                                                ),
-                                                "new_identifier": (
-                                                    str(issue_activity.get("new_identifier"))
-                                                    if issue_activity.get("new_identifier")
-                                                    else None
-                                                ),
-                                                "activity_time": issue_activity.get("created_at"),
-                                            },
-                                        },
-                                    )
-                                )
-                            bulk_notifications.append(notification)
-
-            # save new mentions for the particular issue and remove the mentions that has been deleted from the description # noqa: E501
-            update_mentions_for_issue(
-                issue=issue,
-                project=project,
-                new_mentions=new_mentions,
-                removed_mention=removed_mention,
-            )
-            # Bulk create notifications
+        if bulk_notifications:
             Notification.objects.bulk_create(bulk_notifications, batch_size=100)
+        if bulk_email_logs:
             EmailNotificationLog.objects.bulk_create(bulk_email_logs, batch_size=100, ignore_conflicts=True)
+        if bulk_telegram_logs:
+            TelegramNotificationLog.objects.bulk_create(bulk_telegram_logs, batch_size=100, ignore_conflicts=True)
+
+        flush_immediate_notifications(immediate_email_logs, immediate_telegram_logs)
         return
     except Exception as e:
-        print(e)
+        log_exception(e)
         return

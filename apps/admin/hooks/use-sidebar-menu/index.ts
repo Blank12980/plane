@@ -12,12 +12,14 @@ export function useSidebarMenu(): TSidebarMenuItem[] {
   return [
     coreSidebarMenuLinks.general,
     coreSidebarMenuLinks.email,
+    coreSidebarMenuLinks.telegram,
     coreSidebarMenuLinks.mail,
     coreSidebarMenuLinks.mcp,
     coreSidebarMenuLinks.authentication,
     coreSidebarMenuLinks.workspace,
     coreSidebarMenuLinks.users,
     coreSidebarMenuLinks.ai,
+    coreSidebarMenuLinks.playground,
     coreSidebarMenuLinks.image,
   ];
 }

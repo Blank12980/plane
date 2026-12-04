@@ -78,6 +78,70 @@ def get_default_preference():
     }
 
 
+def default_email_preferences():
+    return {
+        "events": {
+            "property_change": True,
+            "state_change": True,
+            "issue_completed": True,
+            "comment": True,
+            "mention": True,
+            "assigned": True,
+            "time_budget": True,
+        },
+        "relations": {
+            "created": True,
+            "assigned": True,
+            "subscribed": True,
+            "mentioned": True,
+        },
+        "delivery_mode": "batched",
+        "quiet_hours": {
+            "enabled": False,
+            "start": "22:00",
+            "end": "08:00",
+            "mute": True,
+        },
+        "muted_workspace_ids": [],
+        "muted_project_ids": [],
+        "workspace_overrides": {},
+        "project_overrides": {},
+    }
+
+
+def default_telegram_preferences():
+    return {
+        "events": {
+            "property_change": False,
+            "state_change": True,
+            "issue_completed": True,
+            "comment": True,
+            "mention": True,
+            "assigned": True,
+            "time_budget": True,
+        },
+        "relations": {
+            "created": True,
+            "assigned": True,
+            "subscribed": True,
+            "mentioned": True,
+        },
+        "delivery_mode": "immediate",
+        "include_comment_body": True,
+        "include_link": True,
+        "quiet_hours": {
+            "enabled": False,
+            "start": "22:00",
+            "end": "08:00",
+            "mute": True,
+        },
+        "muted_workspace_ids": [],
+        "muted_project_ids": [],
+        "workspace_overrides": {},
+        "project_overrides": {},
+    }
+
+
 class UserNotificationPreference(BaseModel):
     # user it is related to
     user = models.ForeignKey(
@@ -100,18 +164,33 @@ class UserNotificationPreference(BaseModel):
         null=True,
     )
 
-    # preference fields
+    # legacy flat preference fields (synced with email_preferences.events for backwards compatibility)
     property_change = models.BooleanField(default=True)
     state_change = models.BooleanField(default=True)
     comment = models.BooleanField(default=True)
     mention = models.BooleanField(default=True)
     issue_completed = models.BooleanField(default=True)
 
+    # per-channel master toggles (email ON by default, telegram OFF by default)
+    email_enabled = models.BooleanField(default=True)
+    telegram_enabled = models.BooleanField(default=False)
+
+    # flexible per-channel structured rules (events, relations, delivery_mode, quiet_hours, workspace/project overrides)
+    email_preferences = models.JSONField(default=default_email_preferences, blank=True)
+    telegram_preferences = models.JSONField(default=default_telegram_preferences, blank=True)
+
     class Meta:
         verbose_name = "UserNotificationPreference"
         verbose_name_plural = "UserNotificationPreferences"
         db_table = "user_notification_preferences"
         ordering = ("-created_at",)
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user"],
+                condition=models.Q(workspace__isnull=True, project__isnull=True, deleted_at__isnull=True),
+                name="uniq_global_user_notif_pref",
+            )
+        ]
 
     def __str__(self):
         """Return the user"""
@@ -127,17 +206,24 @@ class EmailNotificationLog(BaseModel):
     )
     triggered_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
+        on_delete=models.SET_NULL,
         related_name="triggered_emails",
+        null=True,
+        blank=True,
     )
-    # entity - can be issues, pages, etc.
+    # entity - can be issues, pages, module, project, etc.
     entity_identifier = models.UUIDField(null=True)
     entity_name = models.CharField(max_length=255)
+    # event classification & delivery scheduling
+    event_type = models.CharField(max_length=64, blank=True, default="")
+    delivery_mode = models.CharField(max_length=16, default="batched")
+    deliver_after = models.DateTimeField(null=True, blank=True)
     # data
     data = models.JSONField(null=True)
     # sent at
     processed_at = models.DateTimeField(null=True)
     sent_at = models.DateTimeField(null=True)
+    error_message = models.CharField(max_length=500, blank=True, default="")
     entity = models.CharField(max_length=200)
     old_value = models.CharField(max_length=300, blank=True, null=True)
     new_value = models.CharField(max_length=300, blank=True, null=True)
@@ -147,3 +233,6 @@ class EmailNotificationLog(BaseModel):
         verbose_name_plural = "Email Notification Logs"
         db_table = "email_notification_logs"
         ordering = ("-created_at",)
+        indexes = [
+            models.Index(fields=["processed_at", "deliver_after"], name="email_notif_proc_deliv_idx"),
+        ]

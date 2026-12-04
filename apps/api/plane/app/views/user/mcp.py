@@ -40,11 +40,29 @@ def own_mcp_tokens(user):
     return APIToken.objects.filter(user=user, source="mcp").select_related("user", "workspace").order_by("-created_at")
 
 
+def _is_super_admin(user) -> bool:
+    from plane.license.models import INSTANCE_SUPER_ADMIN_ROLE, Instance, InstanceAdmin
+
+    instance = Instance.objects.first()
+    if instance is None:
+        return False
+    return InstanceAdmin.objects.filter(
+        instance=instance, user=user, role__gte=INSTANCE_SUPER_ADMIN_ROLE
+    ).exists()
+
+
+def _visible_scopes_for_user(user, allowed_scopes: list[str]) -> list[str]:
+    if "instance:admin" in allowed_scopes and not _is_super_admin(user):
+        return [s for s in allowed_scopes if s != "instance:admin"]
+    return list(allowed_scopes)
+
+
 class UserMcpEndpoint(BaseAPIView):
     """Everything the profile settings need to connect an AI agent to Gizmo on behalf of the signed-in user."""
 
     def get(self, request):
         policy = get_mcp_policy()
+        visible_scopes = _visible_scopes_for_user(request.user, policy["allowed_scopes"])
         return Response(
             {
                 "enabled": policy["enabled"],
@@ -53,7 +71,7 @@ class UserMcpEndpoint(BaseAPIView):
                 "policy": {
                     "allow_all_workspaces": policy["allow_all_workspaces"],
                     "allow_oauth": policy["allow_oauth"],
-                    "allowed_scopes": policy["allowed_scopes"],
+                    "allowed_scopes": visible_scopes,
                     "max_token_days": policy["max_token_days"],
                     "default_rate_limit": policy["default_rate_limit"],
                 },
@@ -88,10 +106,22 @@ class UserMcpTokenEndpoint(BaseAPIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
+        if "instance:admin" in data["scopes"]:
+            if not _is_super_admin(request.user):
+                return Response(
+                    {"scopes": ["Only an instance super administrator can issue tokens with 'instance:admin'."]},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if not data["all_workspaces"]:
+                return Response(
+                    {"all_workspaces": ["Tokens with 'instance:admin' must be unbound (all_workspaces=true)."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         if data["all_workspaces"]:
             # unbound token: it works in every workspace the user belongs to, now and later
             workspace = None
-            if not connectable_workspaces(request.user).exists():
+            if not connectable_workspaces(request.user).exists() and "instance:admin" not in data["scopes"]:
                 return Response(
                     {"all_workspaces": ["You do not belong to any workspace."]}, status=status.HTTP_400_BAD_REQUEST
                 )

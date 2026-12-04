@@ -7,6 +7,7 @@
 // gizmo imports
 import { API_BASE_URL } from "@plane/constants";
 import type {
+  TMcpActivityFilters,
   TMcpAdminOAuthConnection,
   TMcpCall,
   TMcpOverview,
@@ -93,9 +94,18 @@ export class McpService extends APIService {
       });
   }
 
-  /** Recent tool calls (tool name, status, time; never secrets). */
-  async adminActivity(limit = 50): Promise<TMcpCall[]> {
-    return this.get("/api/instances/mcp/activity/", { params: { limit } })
+  /** Recent tool calls (tool name, caller, duration, status, time; never secrets). */
+  async adminActivity(limitOrFilters: number | TMcpActivityFilters = 50): Promise<TMcpCall[]> {
+    const params: Record<string, string | number> =
+      typeof limitOrFilters === "number"
+        ? { limit: limitOrFilters }
+        : {
+            limit: limitOrFilters.limit ?? 50,
+            ...(limitOrFilters.days ? { days: limitOrFilters.days } : {}),
+            ...(limitOrFilters.tool ? { tool: limitOrFilters.tool } : {}),
+            ...(limitOrFilters.status ? { status: limitOrFilters.status } : {}),
+          };
+    return this.get("/api/instances/mcp/activity/", { params })
       .then((response) => response.data)
       .catch((error) => {
         throw error?.response?.data;

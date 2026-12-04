@@ -230,6 +230,13 @@ from .notification.base import (
     UnreadNotificationEndpoint,
     UserNotificationPreferenceEndpoint,
 )
+from .notification.telegram import (
+    TelegramWebhookEndpoint,
+    UserNotificationScopesEndpoint,
+    UserTelegramEndpoint,
+    UserTelegramLinkEndpoint,
+    UserTelegramTestEndpoint,
+)
 
 from .exporter.base import ExportIssuesEndpoint
 

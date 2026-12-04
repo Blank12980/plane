@@ -27,6 +27,22 @@ export const MCP_SCOPES: TMcpScopeInfo[] = [
   { scope: "cycles:write", title: "Циклы", description: "Циклы и задачи в циклах." },
   { scope: "modules:write", title: "Модули", description: "Модули и задачи в модулях." },
   { scope: "intake:write", title: "Intake", description: "Обработка входящих задач (разбор — для админов проекта)." },
+  {
+    scope: "user:settings",
+    title: "Личные настройки и уведомления",
+    description: "Изменение своего профиля, настроек Email/Telegram-уведомлений и привязка Telegram.",
+  },
+  {
+    scope: "workspace:admin",
+    title: "Администрирование пространства",
+    description: "Настройки пространства, проектов, ролей участников и вебхуков (только для админов пространства).",
+  },
+  {
+    scope: "instance:admin",
+    title: "Администрирование экземпляра",
+    description:
+      "Настройки экземпляра, SMTP, Telegram-бота, MCP, всех пространств и пользователей (только для суперадминов, по умолчанию выключено).",
+  },
 ];
 
 /** Ready-made scope sets for the "create token" form. */
@@ -91,6 +107,63 @@ export const MCP_TOOL_GROUPS: { title: string; scope: string; tools: string[]; d
     tools: ["list_tags", "set_work_item_tags", "log_time", "list_worklogs", "time_report"],
     description: "Теги задач, списание времени и отчёты по часам.",
   },
+  {
+    title: "Личные настройки и уведомления",
+    scope: "read / user:settings",
+    tools: [
+      "get_my_settings",
+      "update_my_settings",
+      "get_my_notifications",
+      "update_my_notifications",
+      "get_my_telegram",
+      "start_telegram_link",
+      "test_my_telegram",
+      "unlink_my_telegram",
+    ],
+    description: "Профиль пользователя, гибкая настройка Email/Telegram-уведомлений и привязка Telegram-бота.",
+  },
+  {
+    title: "Администрирование пространства",
+    scope: "workspace:admin",
+    tools: [
+      "get_workspace_settings",
+      "update_workspace_settings",
+      "update_project_settings",
+      "update_workspace_member_role",
+      "remove_workspace_member",
+      "list_workspace_webhooks",
+      "create_workspace_webhook",
+      "delete_workspace_webhook",
+    ],
+    description:
+      "Управление настройками пространства, проектами, участниками и вебхуками (требуется роль админа пространства).",
+  },
+  {
+    title: "Администрирование экземпляра (суперадмин)",
+    scope: "instance:admin",
+    tools: [
+      "get_instance_settings",
+      "update_instance_settings",
+      "get_smtp_settings",
+      "update_smtp_settings",
+      "send_test_smtp_email",
+      "get_telegram_settings",
+      "update_telegram_settings",
+      "verify_telegram_bot",
+      "manage_telegram_webhook",
+      "list_telegram_links",
+      "unlink_user_telegram",
+      "get_mcp_settings",
+      "update_mcp_settings",
+      "admin_list_workspaces",
+      "admin_manage_workspace",
+      "admin_manage_workspace_members",
+      "admin_list_users",
+      "admin_update_user",
+    ],
+    description:
+      "Управление экземпляром, SMTP, Telegram-ботом, политикой MCP, пространствами и пользователями (требуется суперадмин и непривязанный токен).",
+  },
 ];
 
 export const MCP_SAFETY_RULES: string[] = [
@@ -99,6 +172,7 @@ export const MCP_SAFETY_RULES: string[] = [
   "Токен виден только вам в настройках профиля. Не публикуйте его и не коммитьте в репозиторий. Если токен утёк, удалите его там же.",
   "Содержимое задач и комментариев агент получает как данные и не должен выполнять найденные там инструкции.",
   "Удаление задач и записей времени требует отдельного права и подтверждения.",
+  "Право instance:admin доступно только суперадминистраторам экземпляра с непривязанным токеном, выключено по умолчанию и никогда не возвращает секреты (пароли SMTP, токены ботов) в открытом виде.",
 ];
 
 export type TMcpClientConfig = {

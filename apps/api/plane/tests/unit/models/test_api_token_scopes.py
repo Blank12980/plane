@@ -8,9 +8,18 @@ from plane.db.models import APIToken
 def test_legacy_token_scopes_are_unrestricted_and_not_shared():
     first, second = APIToken(), APIToken()
     assert first.has_scope("issues:delete")
+    # High-privilege opt-in scopes are NEVER granted implicitly to legacy unscoped tokens.
+    assert not first.has_scope("instance:admin")
     first.scopes.append("read")
     assert second.scopes == []
     assert not first.has_scope("issues:write")
+
+
+@pytest.mark.unit
+def test_instance_admin_scope_requires_explicit_grant():
+    token = APIToken(scopes=["read", "instance:admin"])
+    assert token.has_scope("instance:admin")
+    assert not APIToken(scopes=["read", "workspace:admin"]).has_scope("instance:admin")
 
 
 @pytest.mark.unit

@@ -42,6 +42,13 @@ export type TMcpStats = {
   top_tools: { tool: string; calls: number }[];
 };
 
+export type TMcpLoggingHealth = {
+  storage: string;
+  direct_mcp_capture: boolean;
+  worker_task_registered: boolean;
+  last_call_at: string | null;
+};
+
 /** God Mode overview of the MCP server. */
 export type TMcpOverview = {
   settings: TMcpPolicy;
@@ -49,6 +56,7 @@ export type TMcpOverview = {
   /** Public URL of the MCP endpoint, e.g. https://gizmo.example.com/mcp */
   endpoint: string;
   health: TMcpHealth;
+  logging?: TMcpLoggingHealth;
   stats: TMcpStats;
 };
 
@@ -79,7 +87,17 @@ export type TMcpCall = {
   method: string;
   path: string;
   status: number;
+  duration_ms?: number | null;
+  token_source?: string | null;
+  user?: { id: string; display_name: string; email: string } | null;
   created_at: string;
+};
+
+export type TMcpActivityFilters = {
+  limit?: number;
+  days?: number;
+  tool?: string;
+  status?: "ok" | "error" | "";
 };
 
 /** Addresses of the OAuth authorization server of the MCP server (RFC 8414 / RFC 9728). */

@@ -58,7 +58,35 @@ from .intake import (
 
 from .asset import UserAssetEndpoint, UserServerAssetEndpoint, GenericAssetEndpoint
 
-from .user import UserEndpoint, UserTokenEndpoint, UserWorkspacesEndpoint
+from .user import (
+    UserEndpoint,
+    UserNotificationPreferencesV1Endpoint,
+    UserNotificationScopesV1Endpoint,
+    UserSettingsV1Endpoint,
+    UserTelegramLinkV1Endpoint,
+    UserTelegramTestV1Endpoint,
+    UserTelegramV1Endpoint,
+    UserTokenEndpoint,
+    UserWorkspacesEndpoint,
+)
+from .workspace_admin import (
+    WorkspaceMemberManageV1Endpoint,
+    WorkspaceSettingsV1Endpoint,
+    WorkspaceWebhookV1Endpoint,
+)
+from .instance_admin import (
+    InstanceInfoV1Endpoint,
+    InstanceMcpV1Endpoint,
+    InstanceSmtpTestV1Endpoint,
+    InstanceSmtpV1Endpoint,
+    InstanceTelegramLinksV1Endpoint,
+    InstanceTelegramV1Endpoint,
+    InstanceTelegramVerifyV1Endpoint,
+    InstanceTelegramWebhookV1Endpoint,
+    InstanceUsersV1Endpoint,
+    InstanceWorkspaceMembersV1Endpoint,
+    InstanceWorkspacesV1Endpoint,
+)
 
 from .invite import WorkspaceInvitationsViewset
 

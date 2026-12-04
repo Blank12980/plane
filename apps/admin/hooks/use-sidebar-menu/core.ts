@@ -4,7 +4,7 @@
  * See the LICENSE file for details.
  */
 
-import { Bot, Image, BrainCog, Cog, Mail, Server, Users } from "lucide-react";
+import { Bot, FlaskConical, Image, BrainCog, Cog, Mail, Send, Server, Users } from "lucide-react";
 // gizmo imports
 import { LockIcon, WorkspaceIcon } from "@plane/propel/icons";
 // types
@@ -13,12 +13,14 @@ import type { TSidebarMenuItem } from "./types";
 export type TCoreSidebarMenuKey =
   | "general"
   | "email"
+  | "telegram"
   | "mail"
   | "mcp"
   | "workspace"
   | "users"
   | "authentication"
   | "ai"
+  | "playground"
   | "image";
 
 export const coreSidebarMenuLinks: Record<TCoreSidebarMenuKey, TSidebarMenuItem> = {
@@ -31,8 +33,14 @@ export const coreSidebarMenuLinks: Record<TCoreSidebarMenuKey, TSidebarMenuItem>
   email: {
     Icon: Mail,
     name: "Email",
-    description: "Настройка SMTP для исходящей почты.",
+    description: "Настройка SMTP и политики почтовых уведомлений.",
     href: `/email/`,
+  },
+  telegram: {
+    Icon: Send,
+    name: "Telegram",
+    description: "Настройка Telegram-бота и уведомлений.",
+    href: `/telegram/`,
   },
   mail: {
     Icon: Server,
@@ -67,8 +75,14 @@ export const coreSidebarMenuLinks: Record<TCoreSidebarMenuKey, TSidebarMenuItem>
   ai: {
     Icon: BrainCog,
     name: "Искусственный интеллект",
-    description: "Ключи и настройки AI-провайдера.",
+    description: "Провайдеры, ключи, модели, бенчмарки и журнал запросов.",
     href: `/ai/`,
+  },
+  playground: {
+    Icon: FlaskConical,
+    name: "Playground и диагностика",
+    description: "Проверка SMTP, Telegram, ИИ и служб экземпляра.",
+    href: `/playground/`,
   },
   image: {
     Icon: Image,

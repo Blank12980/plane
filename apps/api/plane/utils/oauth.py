@@ -415,9 +415,12 @@ def issue_tokens(connection: OAuthConnection, policy, first=False) -> dict:
             source=API_TOKEN_SOURCE_OAUTH,
             description="Issued by the OAuth authorization server of the MCP server",
         )
+    # Dynamically intersect connection scopes with current God Mode policy on every issue/refresh
+    allowed = set(policy.get("allowed_scopes") or [])
+    effective_scopes = [s for s in connection.scopes if s in allowed] or ["read"]
     token.label = f"OAuth: {connection.client.client_name}"[:255]
     token.workspace = connection.workspace
-    token.scopes = list(connection.scopes)
+    token.scopes = effective_scopes
     token.allowed_rate_limit = policy["default_rate_limit"]
     token.token = access_value
     token.is_active = True
@@ -437,7 +440,7 @@ def issue_tokens(connection: OAuthConnection, policy, first=False) -> dict:
         "token_type": "Bearer",
         "expires_in": ACCESS_TOKEN_SECONDS,
         "refresh_token": refresh_value,
-        "scope": " ".join(connection.scopes),
+        "scope": " ".join(effective_scopes),
     }
 
 

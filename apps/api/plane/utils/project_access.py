@@ -312,7 +312,7 @@ class ProjectAccessMixin:
         if request.method not in ("GET", "HEAD", "OPTIONS") and isinstance(request.data, dict):
             for key in ("project_id", "project", "target_project_id", "destination_project_id"):
                 target_project = request.data.get(key)
-                if target_project and not isinstance(target_project, (list, dict)):
+                if target_project and not isinstance(target_project, (bool, list, dict)):
                     require_project_access(request.user, slug, target_project)
             entity_type = request.data.get("entity_type")
             entity_id = request.data.get("entity_identifier")

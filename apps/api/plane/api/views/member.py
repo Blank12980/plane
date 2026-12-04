@@ -90,6 +90,7 @@ class WorkspaceMemberAPIEndpoint(BaseAPIView):
         for workspace_member in workspace_members:
             user_data = UserLiteSerializer(workspace_member.member).data
             user_data["role"] = workspace_member.role
+            user_data["membership_id"] = str(workspace_member.id)
             users_with_roles.append(user_data)
 
         return Response(users_with_roles, status=status.HTTP_200_OK)

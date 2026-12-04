@@ -748,6 +748,13 @@ class IssueCommentSerializer(CommentThreadValidationMixin, BaseSerializer):
         ]
         return CommentAttachmentSerializer(assets, many=True).data
 
+    def validate_comment_html(self, value):
+        if value:
+            from plane.utils.content_validator import validate_html_content
+
+            return validate_html_content(value)
+        return value
+
     class Meta:
         model = IssueComment
         fields = "__all__"

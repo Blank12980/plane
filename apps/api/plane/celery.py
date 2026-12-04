@@ -30,7 +30,15 @@ app.conf.beat_schedule = {
     # Intra day recurring jobs
     "check-every-five-minutes-to-send-email-notifications": {
         "task": "plane.bgtasks.email_notification_task.stack_email_notification",
+        "schedule": crontab(minute="*"),  # Runs every minute; honors EmailNotificationSettings.batch_interval_minutes
+    },
+    "check-every-five-minutes-to-send-telegram-notifications": {
+        "task": "plane.bgtasks.telegram_notification_task.stack_telegram_notification",
         "schedule": crontab(minute="*/5"),  # Every 5 minutes
+    },
+    "poll-telegram-bot-updates-every-minute": {
+        "task": "plane.bgtasks.telegram_notification_task.poll_telegram_updates",
+        "schedule": crontab(minute="*"),  # Active only when delivery_mode == "polling"
     },
     "run-every-6-hours-for-instance-trace": {
         "task": "plane.license.bgtasks.tracer.instance_traces",
@@ -60,6 +68,10 @@ app.conf.beat_schedule = {
     "check-every-day-to-delete-email-notification-logs": {
         "task": "plane.bgtasks.cleanup_task.delete_email_notification_logs",
         "schedule": crontab(hour=2, minute=45),  # UTC 02:45
+    },
+    "check-every-day-to-delete-telegram-notification-logs": {
+        "task": "plane.bgtasks.telegram_notification_task.delete_telegram_notification_logs",
+        "schedule": crontab(hour=2, minute=50),  # UTC 02:50
     },
     "check-every-day-to-delete-page-versions": {
         "task": "plane.bgtasks.cleanup_task.delete_page_versions",

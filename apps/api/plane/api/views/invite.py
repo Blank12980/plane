@@ -15,9 +15,9 @@ from drf_spectacular.utils import (
 
 # Module imports
 from plane.api.views.base import BaseViewSet
+from plane.api.views.workspace_admin import WorkspaceAdminV1Permission
 from plane.db.models import WorkspaceMemberInvite, Workspace
 from plane.api.serializers import WorkspaceInviteSerializer
-from plane.utils.permissions import WorkspaceOwnerPermission
 from plane.utils.openapi.parameters import WORKSPACE_SLUG_PARAMETER
 
 
@@ -30,7 +30,7 @@ class WorkspaceInvitationsViewset(BaseViewSet):
     model = WorkspaceMemberInvite
 
     permission_classes = [
-        WorkspaceOwnerPermission,
+        WorkspaceAdminV1Permission,
     ]
 
     def get_queryset(self):

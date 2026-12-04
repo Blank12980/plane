@@ -16,6 +16,7 @@ export default [
     route("workspace/:workspaceId", "./(all)/(dashboard)/workspace/members/page.tsx"),
     route("users", "./(all)/(dashboard)/users/page.tsx"),
     route("email", "./(all)/(dashboard)/email/page.tsx"),
+    route("telegram", "./(all)/(dashboard)/telegram/page.tsx"),
     route("mail", "./(all)/(dashboard)/mail/page.tsx"),
     route("mcp", "./(all)/(dashboard)/mcp/page.tsx"),
     route("authentication", "./(all)/(dashboard)/authentication/page.tsx"),
@@ -24,6 +25,7 @@ export default [
     route("authentication/google", "./(all)/(dashboard)/authentication/google/page.tsx"),
     route("authentication/gitea", "./(all)/(dashboard)/authentication/gitea/page.tsx"),
     route("ai", "./(all)/(dashboard)/ai/page.tsx"),
+    route("playground", "./(all)/(dashboard)/playground/page.tsx"),
     route("image", "./(all)/(dashboard)/image/page.tsx"),
   ]),
   // Catch-all route for 404 handling - must be last
