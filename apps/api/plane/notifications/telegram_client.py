@@ -6,12 +6,15 @@
 
 - Always pins requests to https://api.telegram.org (never configurable to arbitrary hosts).
 - Never follows redirects (prevents leaking bot token in URL across redirects).
-- Redacts bot tokens from all exception messages and error descriptions.
+- Supports an optional per-client HTTPS/HTTP/SOCKS5 proxy used strictly for api.telegram.org.
+- Redacts bot tokens and proxy credentials from all exception messages and error descriptions.
 """
 
 # Python imports
+import ipaddress
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 # Third party imports
 import requests
@@ -19,6 +22,16 @@ import requests
 TELEGRAM_API_BASE_URL = "https://api.telegram.org"
 BOT_TOKEN_PATTERN = re.compile(r"^\d{5,20}:[A-Za-z0-9_-]{20,128}$")
 BOT_TOKEN_IN_URL_PATTERN = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
+URL_CREDENTIALS_PATTERN = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^@\s/]+)@")
+ALLOWED_PROXY_SCHEMES = ("https", "http", "socks5", "socks5h")
+PROXY_URL_MAX_LENGTH = 512
+BLOCKED_PROXY_HOSTNAMES = frozenset({"metadata.google.internal", "metadata", "instance-data"})
+BLOCKED_PROXY_NETWORKS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("100.100.100.200/32"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
 DEFAULT_TIMEOUT_SECONDS = 15
 MAX_MESSAGE_LENGTH = 4096
 
@@ -26,6 +39,102 @@ MAX_MESSAGE_LENGTH = 4096
 def redact_bot_token(text: Any) -> str:
     """Strip Telegram bot tokens from URLs or error strings before logging or returning to callers."""
     return BOT_TOKEN_IN_URL_PATTERN.sub("bot[REDACTED]", str(text or ""))
+
+
+def redact_proxy_credentials(text: Any) -> str:
+    """Strip embedded proxy credentials (user:pass@) from URLs or error strings."""
+    return URL_CREDENTIALS_PATTERN.sub(r"\1[REDACTED]@", str(text or ""))
+
+
+def redact_telegram_secrets(text: Any) -> str:
+    """Redact both Telegram bot tokens and proxy URL credentials from error strings."""
+    return redact_proxy_credentials(redact_bot_token(text))
+
+
+def validate_proxy_url(proxy_url: str) -> str:
+    """Validate and normalize an optional HTTPS/HTTP/SOCKS5 proxy URL for Telegram Bot API."""
+    if not isinstance(proxy_url, str):
+        raise ValueError("Proxy URL must be a string.")
+    cleaned = proxy_url.strip()
+    if not cleaned:
+        raise ValueError("Proxy URL is required.")
+    if len(cleaned) > PROXY_URL_MAX_LENGTH:
+        raise ValueError(f"Proxy URL must be {PROXY_URL_MAX_LENGTH} characters or fewer.")
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise ValueError("Proxy URL must not contain whitespace or control characters.")
+
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ALLOWED_PROXY_SCHEMES:
+        raise ValueError("Proxy URL must use https://, http://, socks5://, or socks5h://.")
+    if parsed.params or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+        raise ValueError("Proxy URL must not contain a path, query parameters, or fragment.")
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise ValueError("Proxy URL must include a valid hostname.")
+    if (
+        hostname in BLOCKED_PROXY_HOSTNAMES
+        or hostname.endswith(".metadata.google.internal")
+        or hostname.endswith(".internal.metadata")
+    ):
+        raise ValueError("Metadata hostnames are not allowed for proxy.")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid port in proxy URL.") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Port in proxy URL must be between 1 and 65535.")
+
+    try:
+        ip_literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        candidates = [ip_literal]
+        if isinstance(ip_literal, ipaddress.IPv6Address) and ip_literal.ipv4_mapped is not None:
+            candidates.append(ip_literal.ipv4_mapped)
+        for candidate in candidates:
+            if candidate.is_unspecified or candidate.is_multicast or any(
+                candidate in net for net in BLOCKED_PROXY_NETWORKS
+            ):
+                raise ValueError(
+                    "Link-local, metadata, multicast, or unspecified IP addresses are not allowed for proxy."
+                )
+
+    normalized = scheme + cleaned[len(parsed.scheme) :]
+    if parsed.path == "/" and normalized.endswith("/"):
+        normalized = normalized[:-1]
+    return normalized
+
+
+def mask_proxy_url(proxy_url: str | None) -> str:
+    """Return a masked display proxy URL (hiding username/password while keeping scheme/host/port)."""
+    if not proxy_url or not isinstance(proxy_url, str) or not proxy_url.strip():
+        return ""
+    try:
+        parsed = urlparse(proxy_url.strip())
+        hostname = (parsed.hostname or "").strip()
+        port = parsed.port
+    except ValueError:
+        return "••••••••"
+    if not parsed.scheme or not hostname:
+        return "••••••••"
+    scheme = parsed.scheme.lower()
+    host_display = f"[{hostname}]" if ":" in hostname else hostname
+    port_suffix = f":{port}" if port is not None else ""
+    if parsed.username is not None or parsed.password is not None:
+        return f"{scheme}://••••••@{host_display}{port_suffix}"
+    return f"{scheme}://{host_display}{port_suffix}"
+
+
+def _to_requests_proxy_url(proxy_url: str) -> str:
+    """Force remote DNS resolution (socks5h://) for SOCKS5 proxies."""
+    if proxy_url.lower().startswith("socks5://"):
+        return "socks5h://" + proxy_url[len("socks5://") :]
+    return proxy_url
 
 
 def is_valid_bot_token_format(token: str | None) -> bool:
@@ -45,7 +154,7 @@ def mask_bot_token(token: str | None) -> str:
 
 
 class TelegramAPIError(Exception):
-    """Sanitized error from Telegram Bot API (never contains the bot token)."""
+    """Sanitized error from Telegram Bot API (never contains the bot token or proxy credentials)."""
 
     def __init__(
         self,
@@ -55,7 +164,7 @@ class TelegramAPIError(Exception):
         error_code: int | None = None,
         retry_after: int | None = None,
     ):
-        safe_desc = redact_bot_token(description)
+        safe_desc = redact_telegram_secrets(description)
         super().__init__(safe_desc)
         self.description = safe_desc
         self.status_code = status_code
@@ -82,26 +191,59 @@ class TelegramAPIError(Exception):
 class TelegramBotClient:
     """Thin HTTPS client for Telegram Bot API methods used by Gizmo."""
 
-    def __init__(self, bot_token: str, *, timeout: int = DEFAULT_TIMEOUT_SECONDS):
+    def __init__(self, bot_token: str, *, timeout: int = DEFAULT_TIMEOUT_SECONDS, proxy_url: str | None = None):
         token = (bot_token or "").strip()
         if not is_valid_bot_token_format(token):
             raise TelegramAPIError("Invalid Telegram bot token format.", status_code=400)
+        cleaned_proxy: str | None = None
+        if proxy_url and str(proxy_url).strip():
+            try:
+                cleaned_proxy = validate_proxy_url(str(proxy_url))
+            except ValueError as exc:
+                raise TelegramAPIError(f"Invalid Telegram proxy URL: {exc}", status_code=400) from exc
         self._token = token
         self._timeout = timeout
+        self._proxy_url = cleaned_proxy
+
+    @property
+    def uses_proxy(self) -> bool:
+        return bool(self._proxy_url)
 
     def _call(self, method: str, payload: dict | None = None, *, timeout: int | None = None) -> Any:
         url = f"{TELEGRAM_API_BASE_URL}/bot{self._token}/{method}"
+        proxies = {"https": _to_requests_proxy_url(self._proxy_url)} if self._proxy_url else None
         try:
-            response = requests.post(
-                url,
-                json=payload or {},
-                timeout=timeout or self._timeout,
-                allow_redirects=False,
-            )
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.post(
+                    url,
+                    json=payload or {},
+                    timeout=timeout or self._timeout,
+                    allow_redirects=False,
+                    proxies=proxies,
+                )
+        except requests.exceptions.InvalidSchema as exc:
+            if "socks" in str(exc).lower():
+                raise TelegramAPIError(
+                    "SOCKS5 proxy support requires the PySocks package.",
+                    status_code=500,
+                ) from exc
+            raise TelegramAPIError(
+                f"Telegram API proxy schema error: {redact_telegram_secrets(exc)}",
+                status_code=400,
+            ) from exc
+        except requests.exceptions.ProxyError as exc:
+            raise TelegramAPIError(
+                f"Telegram API proxy error: {redact_telegram_secrets(exc)}",
+                status_code=502,
+            ) from exc
         except requests.Timeout as exc:
             raise TelegramAPIError("Telegram API request timed out.", status_code=504) from exc
         except requests.RequestException as exc:
-            raise TelegramAPIError(f"Telegram API network error: {redact_bot_token(exc)}", status_code=502) from exc
+            raise TelegramAPIError(
+                f"Telegram API network error: {redact_telegram_secrets(exc)}",
+                status_code=502,
+            ) from exc
 
         if 300 <= response.status_code < 400:
             raise TelegramAPIError("Unexpected redirect from Telegram API.", status_code=502)

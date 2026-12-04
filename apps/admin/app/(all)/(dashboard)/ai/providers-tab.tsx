@@ -51,6 +51,11 @@ export function AIProvidersTab() {
   const [name, setName] = useState("");
   const [providerType, setProviderType] = useState<TAIProviderType>("openai_compatible");
   const [baseUrl, setBaseUrl] = useState("https://api.openai.com/v1");
+  const [proxyUrlInput, setProxyUrlInput] = useState("");
+  const [showProxyInput, setShowProxyInput] = useState(false);
+  const [editingHasProxy, setEditingHasProxy] = useState(false);
+  const [editingProxyMasked, setEditingProxyMasked] = useState("");
+  const [clearProxy, setClearProxy] = useState(false);
   const [description, setDescription] = useState("");
   const [tagsInput, setTagsInput] = useState("");
   const [headersJson, setHeadersJson] = useState("");
@@ -63,6 +68,11 @@ export function AIProvidersTab() {
     setName("");
     setProviderType("openai_compatible");
     setBaseUrl("https://api.openai.com/v1");
+    setProxyUrlInput("");
+    setShowProxyInput(false);
+    setEditingHasProxy(false);
+    setEditingProxyMasked("");
+    setClearProxy(false);
     setDescription("");
     setTagsInput("");
     setHeadersJson("");
@@ -74,6 +84,11 @@ export function AIProvidersTab() {
     setName(provider.name);
     setProviderType(provider.provider_type);
     setBaseUrl(provider.base_url);
+    setProxyUrlInput("");
+    setShowProxyInput(false);
+    setEditingHasProxy(provider.has_proxy);
+    setEditingProxyMasked(provider.proxy_url_masked);
+    setClearProxy(false);
     setDescription(provider.description);
     setTagsInput(provider.tags.join(", "));
     setHeadersJson(
@@ -108,6 +123,7 @@ export function AIProvidersTab() {
         name: name.trim(),
         provider_type: providerType,
         base_url: baseUrl.trim(),
+        ...(clearProxy ? { clear_proxy_url: true } : proxyUrlInput.trim() ? { proxy_url: proxyUrlInput.trim() } : {}),
         description: description.trim(),
         tags: parseTags(tagsInput),
         default_headers: parsedHeaders,
@@ -122,6 +138,8 @@ export function AIProvidersTab() {
       }
       await mutate();
       await globalMutate("AI_OVERVIEW");
+      await globalMutate("AI_KEYS");
+      await globalMutate("AI_MODELS");
       resetForm();
     } catch (err) {
       setToast({ type: TOAST_TYPE.ERROR, title: "Ошибка", message: errorMessage(err) });
@@ -224,6 +242,68 @@ export function AIProvidersTab() {
                 <code>AI_ALLOWED_INTERNAL_HOSTS</code> на сервере API.
               </span>
             </label>
+            <div className="space-y-2 md:col-span-2">
+              {editingHasProxy && !clearProxy && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-subtle bg-surface-1 px-3 py-2 text-12">
+                  <div>
+                    <span className="text-secondary">Текущий прокси провайдера: </span>
+                    <code className="font-medium text-primary">{editingProxyMasked}</code>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    onClick={() => {
+                      setClearProxy(true);
+                      setProxyUrlInput("");
+                    }}
+                  >
+                    Удалить прокси
+                  </Button>
+                </div>
+              )}
+              {clearProxy && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-warning-subtle bg-warning-subtle/20 px-3 py-2 text-12">
+                  <span className="text-secondary">Прокси провайдера будет удалён после сохранения.</span>
+                  <Button variant="ghost" size="sm" type="button" onClick={() => setClearProxy(false)}>
+                    Отменить
+                  </Button>
+                </div>
+              )}
+              <label className="block space-y-1">
+                <span className="block font-medium text-primary">
+                  {editingHasProxy && !clearProxy
+                    ? "Новый прокси провайдера (оставьте пустым, чтобы не менять)"
+                    : "Прокси провайдера (HTTPS / SOCKS5, необязательно)"}
+                </span>
+                <div className="flex items-center gap-2">
+                  <input
+                    type={showProxyInput ? "text" : "password"}
+                    value={proxyUrlInput}
+                    onChange={(e) => {
+                      setProxyUrlInput(e.target.value);
+                      if (e.target.value.trim()) setClearProxy(false);
+                    }}
+                    placeholder="https://user:pass@proxy.example.com:8443 или socks5h://user:pass@1.2.3.4:1080"
+                    autoComplete="off"
+                    className="font-mono w-full rounded border border-subtle bg-surface-1 px-2.5 py-2 text-12"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    onClick={() => setShowProxyInput((prev) => !prev)}
+                  >
+                    {showProxyInput ? "Скрыть" : "Показать"}
+                  </Button>
+                </div>
+                <span className="block text-11 text-tertiary">
+                  Используется по умолчанию для всех моделей этого провайдера (если у модели не задан отдельный режим).
+                  Поддерживаются <code>https://</code>, <code>http://</code>, <code>socks5://</code> и{" "}
+                  <code>socks5h://</code> (для SOCKS5 DNS-резолвинг идёт через прокси). Шифруется (Fernet) в БД.
+                </span>
+              </label>
+            </div>
             <label className="space-y-1 md:col-span-2">
               <span className="block font-medium text-primary">Описание</span>
               <textarea
@@ -303,7 +383,14 @@ export function AIProvidersTab() {
                       </div>
                     )}
                   </td>
-                  <td className="font-mono px-4 py-2.5 text-12 text-secondary">{provider.base_url}</td>
+                  <td className="px-4 py-2.5">
+                    <div className="font-mono text-12 text-secondary">{provider.base_url}</div>
+                    {provider.has_proxy && (
+                      <div className="mt-0.5 text-11 text-accent-primary">
+                        Прокси: <code>{provider.proxy_url_masked}</code>
+                      </div>
+                    )}
+                  </td>
                   <td className="px-4 py-2.5">
                     <div className="flex flex-wrap gap-1">
                       {provider.tags.length > 0 ? (

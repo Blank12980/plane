@@ -53,6 +53,7 @@ from plane.license.api.views.notifications import (
     apply_telegram_settings_update,
     email_notifications_admin_payload,
     telegram_admin_payload,
+    verify_telegram_bot_connection,
 )
 from plane.license.models import (
     INSTANCE_SUPER_ADMIN_ROLE,
@@ -74,11 +75,7 @@ from plane.notifications.email_service import (
     validate_email_from_address,
     validate_smtp_host,
 )
-from plane.notifications.telegram_client import (
-    TelegramAPIError,
-    TelegramBotClient,
-    is_valid_bot_token_format,
-)
+from plane.notifications.telegram_client import TelegramAPIError
 from plane.notifications.telegram_service import (
     compute_default_webhook_url,
     ensure_webhook_secret,
@@ -472,45 +469,10 @@ class InstanceTelegramVerifyV1Endpoint(SuperAdminBaseAPIView):
 
     @invalidate_cache(path="/api/instances/", user=False)
     def post(self, request):
-        candidate = (request.data.get("bot_token") or "").strip() if isinstance(request.data, dict) else ""
-        using_saved = not bool(candidate)
-        if candidate:
-            if not is_valid_bot_token_format(candidate):
-                return _no_store({"error": "Invalid Telegram bot token format."}, status.HTTP_400_BAD_REQUEST)
-            client = TelegramBotClient(candidate)
-        else:
-            client = get_bot_client()
-            if client is None:
-                return _no_store({"error": "Telegram bot token is not configured."}, status.HTTP_400_BAD_REQUEST)
-
-        try:
-            me = client.get_me()
-            wh = client.get_webhook_info()
-        except TelegramAPIError as exc:
-            return _no_store({"error": exc.description}, status.HTTP_400_BAD_REQUEST)
-
-        if using_saved:
-            row = TelegramSettings.load()
-            row.bot_username = (me.get("username") or "").lstrip("@")[:128]
-            row.bot_display_name = (me.get("first_name") or "")[:255]
-            row.save(update_fields=["bot_username", "bot_display_name", "updated_at"])
-            invalidate_telegram_policy()
-
-        return _no_store(
-            {
-                "ok": True,
-                "bot": {
-                    "id": me.get("id"),
-                    "username": me.get("username", ""),
-                    "first_name": me.get("first_name", ""),
-                },
-                "webhook": {
-                    "url": wh.get("url", ""),
-                    "pending_update_count": wh.get("pending_update_count", 0),
-                    "last_error_message": wh.get("last_error_message", ""),
-                },
-            }
-        )
+        result, error = verify_telegram_bot_connection(request.data, include_can_join_groups=False)
+        if error:
+            return _no_store({"error": error}, status.HTTP_400_BAD_REQUEST)
+        return _no_store(result)
 
 
 class InstanceTelegramWebhookV1Endpoint(SuperAdminBaseAPIView):

@@ -181,6 +181,8 @@ export type TTelegramAdminSettings = {
   enabled: boolean;
   has_bot_token: boolean;
   bot_token_masked: string;
+  has_proxy: boolean;
+  proxy_url_masked: string;
   bot_username: string;
   bot_display_name: string;
   delivery_mode: TTelegramDeliveryMode;
@@ -211,6 +213,8 @@ export type TTelegramAdminUpdate = Partial<{
   enabled: boolean;
   bot_token: string;
   clear_bot_token: boolean;
+  proxy_url: string;
+  clear_proxy_url: boolean;
   delivery_mode: TTelegramDeliveryMode;
   default_user_enabled: boolean;
   allow_user_linking: boolean;
@@ -221,6 +225,7 @@ export type TTelegramAdminUpdate = Partial<{
 
 export type TTelegramVerifyResult = {
   ok: boolean;
+  proxy_used?: boolean;
   bot: {
     id: number;
     username: string;

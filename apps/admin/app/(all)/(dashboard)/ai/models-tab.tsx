@@ -10,7 +10,14 @@ import { Gauge, Pencil, Plus, Star, Trash2 } from "lucide-react";
 import { Button } from "@plane/propel/button";
 import { TOAST_TYPE, setToast } from "@plane/propel/toast";
 import { AiManagementService } from "@plane/services";
-import type { TAIBenchmarkMode, TAIEndpointMode, TAIInputModality, TAIModel, TAIOutputModality } from "@plane/types";
+import type {
+  TAIBenchmarkMode,
+  TAIEndpointMode,
+  TAIInputModality,
+  TAIModel,
+  TAIOutputModality,
+  TAIProxyMode,
+} from "@plane/types";
 import { Loader, ToggleSwitch } from "@plane/ui";
 import { cn } from "@plane/utils";
 
@@ -55,6 +62,11 @@ export function AIModelsTab() {
   const [outputModalities, setOutputModalities] = useState<TAIOutputModality[]>(["Text"]);
   const [endpointMode, setEndpointMode] = useState<TAIEndpointMode>("auto");
   const [endpointPath, setEndpointPath] = useState("");
+  const [proxyMode, setProxyMode] = useState<TAIProxyMode>("inherit");
+  const [proxyUrlInput, setProxyUrlInput] = useState("");
+  const [showProxyInput, setShowProxyInput] = useState(false);
+  const [editingHasProxy, setEditingHasProxy] = useState(false);
+  const [editingProxyMasked, setEditingProxyMasked] = useState("");
   const [description, setDescription] = useState("");
   const [tagsInput, setTagsInput] = useState("");
   const [inputPrice, setInputPrice] = useState("");
@@ -78,6 +90,11 @@ export function AIModelsTab() {
     setOutputModalities(["Text"]);
     setEndpointMode("auto");
     setEndpointPath("");
+    setProxyMode("inherit");
+    setProxyUrlInput("");
+    setShowProxyInput(false);
+    setEditingHasProxy(false);
+    setEditingProxyMasked("");
     setDescription("");
     setTagsInput("");
     setInputPrice("");
@@ -99,6 +116,11 @@ export function AIModelsTab() {
     setOutputModalities(model.output_modalities.length ? model.output_modalities : ["Text"]);
     setEndpointMode(model.endpoint_mode);
     setEndpointPath(model.endpoint_path);
+    setProxyMode(model.proxy_mode || "inherit");
+    setProxyUrlInput("");
+    setShowProxyInput(false);
+    setEditingHasProxy(model.has_proxy);
+    setEditingProxyMasked(model.proxy_url_masked);
     setDescription(model.description);
     setTagsInput(model.tags.join(", "));
     setInputPrice(model.input_price_per_1m ?? "");
@@ -153,6 +175,8 @@ export function AIModelsTab() {
         output_modalities: outputModalities,
         endpoint_mode: endpointMode,
         endpoint_path: endpointMode === "manual" ? endpointPath.trim() : "",
+        proxy_mode: proxyMode,
+        ...(proxyMode === "custom" && proxyUrlInput.trim() ? { proxy_url: proxyUrlInput.trim() } : {}),
         description: description.trim(),
         tags: parseTags(tagsInput),
         input_price_per_1m: inputPrice.trim() ? inputPrice.trim() : null,
@@ -320,6 +344,77 @@ export function AIModelsTab() {
               </div>
             </div>
 
+            <div className="space-y-2 md:col-span-2">
+              <label className="block space-y-1">
+                <span className="block font-medium text-primary">Проксирование запросов (HTTPS / SOCKS5)</span>
+                <select
+                  value={proxyMode}
+                  onChange={(e) => setProxyMode(e.target.value as TAIProxyMode)}
+                  className="w-full max-w-md rounded border border-subtle bg-surface-1 px-2.5 py-2"
+                >
+                  <option value="inherit">Как у провайдера (по умолчанию)</option>
+                  <option value="direct">Напрямую (без прокси)</option>
+                  <option value="custom">Свой прокси для этой модели</option>
+                </select>
+              </label>
+              {proxyMode === "inherit" &&
+                (() => {
+                  const selectedKey = (keys || []).find((k) => k.id === apiKeyId);
+                  return (
+                    <p className="text-11 text-tertiary">
+                      {selectedKey?.provider.has_proxy ? (
+                        <>
+                          Будет использоваться прокси провайдера: <code>{selectedKey.provider.proxy_url_masked}</code>
+                        </>
+                      ) : (
+                        "У выбранного провайдера прокси не задан — запросы пойдут напрямую."
+                      )}
+                    </p>
+                  );
+                })()}
+              {proxyMode === "direct" && (
+                <p className="text-11 text-tertiary">
+                  Запросы этой модели всегда отправляются напрямую, даже если у провайдера указан прокси.
+                </p>
+              )}
+              {proxyMode === "custom" && (
+                <div className="space-y-2">
+                  {editingId && editingHasProxy && (
+                    <div className="rounded border border-subtle bg-surface-1 px-3 py-2 text-12">
+                      <span className="text-secondary">Текущий прокси модели: </span>
+                      <code className="font-medium text-primary">{editingProxyMasked}</code>
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <input
+                      type={showProxyInput ? "text" : "password"}
+                      value={proxyUrlInput}
+                      onChange={(e) => setProxyUrlInput(e.target.value)}
+                      placeholder={
+                        editingId && editingHasProxy
+                          ? "Новый URL прокси (оставьте пустым, чтобы не менять)"
+                          : "https://user:pass@proxy.example.com:8443 или socks5h://user:pass@1.2.3.4:1080"
+                      }
+                      autoComplete="off"
+                      className="font-mono w-full rounded border border-subtle bg-surface-1 px-2.5 py-2 text-12"
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      type="button"
+                      onClick={() => setShowProxyInput((prev) => !prev)}
+                    >
+                      {showProxyInput ? "Скрыть" : "Показать"}
+                    </Button>
+                  </div>
+                  <p className="text-11 text-tertiary">
+                    Поддерживаются <code>https://</code>, <code>http://</code>, <code>socks5://</code> и{" "}
+                    <code>socks5h://</code> (удалённый DNS-резолвинг для SOCKS5). Шифруется (Fernet) в БД.
+                  </p>
+                </div>
+              )}
+            </div>
+
             {/* Input Modalities */}
             <fieldset className="space-y-2 md:col-span-2">
               <legend className="font-medium text-primary">Входные модальности (Input modalities) *</legend>
@@ -483,7 +578,12 @@ export function AIModelsTab() {
                 variant="primary"
                 size="sm"
                 loading={isSaving}
-                disabled={!apiKeyId || !name.trim() || !modelId.trim()}
+                disabled={
+                  !apiKeyId ||
+                  !name.trim() ||
+                  !modelId.trim() ||
+                  (proxyMode === "custom" && !proxyUrlInput.trim() && !editingHasProxy)
+                }
                 onClick={() => void handleSave()}
               >
                 {editingId ? "Сохранить" : "Создать"}
@@ -539,6 +639,14 @@ export function AIModelsTab() {
                       >
                         [{model.endpoint_mode}] {model.resolved_path}
                       </div>
+                      {model.effective_proxy_masked ? (
+                        <div className="mt-0.5 text-11 text-accent-primary">
+                          Прокси ({model.effective_proxy_source === "model" ? "модель" : "провайдер"}):{" "}
+                          <code>{model.effective_proxy_masked}</code>
+                        </div>
+                      ) : model.proxy_mode === "direct" && model.api_key.provider_has_proxy ? (
+                        <div className="mt-0.5 text-11 text-tertiary">Напрямую (без прокси провайдера)</div>
+                      ) : null}
                     </td>
                     <td className="space-y-1 px-4 py-2.5 text-11">
                       <div>

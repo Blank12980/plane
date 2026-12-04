@@ -29,8 +29,10 @@ from plane.ai.endpoints import (
 from plane.ai.gateway import load_media_asset_bytes
 from plane.ai.security import (
     ALLOWED_IMAGE_MIMES,
+    mask_ai_proxy_url,
     sanitize_ai_payload,
     validate_ai_base_url,
+    validate_ai_proxy_url,
     validate_api_secret,
     validate_default_headers,
     validate_endpoint_path,
@@ -41,6 +43,9 @@ from plane.license.models import (
     AI_BENCHMARK_MODES,
     AI_ENDPOINT_MODES,
     AI_PROVIDER_TYPES,
+    AI_PROXY_MODE_CUSTOM,
+    AI_PROXY_MODE_INHERIT,
+    AI_PROXY_MODES,
     AIAPIKey,
     AIMediaAsset,
     AIModel,
@@ -53,6 +58,7 @@ MASKED_SECRET_PLACEHOLDER = "••••••••"
 VALID_PROVIDER_TYPES = {choice[0] for choice in AI_PROVIDER_TYPES}
 VALID_ENDPOINT_MODES = {choice[0] for choice in AI_ENDPOINT_MODES}
 VALID_BENCHMARK_MODES = {choice[0] for choice in AI_BENCHMARK_MODES}
+VALID_PROXY_MODES = {choice[0] for choice in AI_PROXY_MODES}
 
 
 def _no_store(data, http_status=status.HTTP_200_OK) -> Response:
@@ -118,6 +124,8 @@ def serialize_provider(provider: AIProvider) -> dict:
         "name": provider.name,
         "provider_type": provider.provider_type,
         "base_url": provider.base_url,
+        "has_proxy": provider.has_proxy,
+        "proxy_url_masked": provider.proxy_url_masked,
         "description": provider.description,
         "tags": list(provider.tags or []),
         "default_headers": dict(provider.default_headers or {}),
@@ -137,6 +145,8 @@ def serialize_api_key(key: AIAPIKey) -> dict:
             "name": key.provider.name,
             "provider_type": key.provider.provider_type,
             "base_url": key.provider.base_url,
+            "has_proxy": key.provider.has_proxy,
+            "proxy_url_masked": key.provider.proxy_url_masked,
         },
         "name": key.name,
         "description": key.description,
@@ -175,6 +185,9 @@ def serialize_model(model: AIModel) -> dict:
     except ValueError:
         resolved_url, resolved_path, operation = provider.base_url, model.endpoint_path, "chat"
 
+    effective_proxy, effective_proxy_source = model.resolve_effective_proxy()
+    effective_proxy_masked = mask_ai_proxy_url(effective_proxy) if effective_proxy else ""
+
     return {
         "id": str(model.id),
         "api_key_id": str(model.api_key_id),
@@ -188,6 +201,8 @@ def serialize_model(model: AIModel) -> dict:
             "provider_name": provider.name,
             "provider_type": provider.provider_type,
             "base_url": provider.base_url,
+            "provider_has_proxy": provider.has_proxy,
+            "provider_proxy_url_masked": provider.proxy_url_masked,
         },
         "name": model.name,
         "model_id": model.model_id,
@@ -198,6 +213,11 @@ def serialize_model(model: AIModel) -> dict:
         "resolved_endpoint": resolved_url,
         "resolved_path": resolved_path,
         "inferred_operation": operation,
+        "proxy_mode": model.proxy_mode,
+        "has_proxy": model.has_proxy,
+        "proxy_url_masked": model.proxy_url_masked,
+        "effective_proxy_source": effective_proxy_source,
+        "effective_proxy_masked": effective_proxy_masked,
         "description": model.description,
         "tags": list(model.tags or []),
         "input_price_per_1m": str(model.input_price_per_1m) if model.input_price_per_1m is not None else None,
@@ -233,6 +253,8 @@ def serialize_request_log(log: AIRequestLog, *, include_details: bool = False) -
             "name": log.provider_name,
             "provider_type": log.provider_type,
             "base_url": log.provider_base_url,
+            "proxy_source": log.proxy_source or "direct",
+            "proxy_url_masked": log.proxy_url_masked or "",
             "api_key_name": log.api_key_name,
             "api_key_hint": log.api_key_hint,
         },
@@ -318,6 +340,7 @@ class AIOverviewEndpoint(BaseAPIView):
                     "output_modalities": list(OUTPUT_MODALITY_CHOICES),
                     "endpoint_modes": [{"value": k, "label": label} for k, label in AI_ENDPOINT_MODES],
                     "benchmark_modes": [{"value": k, "label": label} for k, label in AI_BENCHMARK_MODES],
+                    "proxy_modes": [{"value": k, "label": label} for k, label in AI_PROXY_MODES],
                 },
                 "stats": {
                     "providers_total": AIProvider.objects.count(),
@@ -359,8 +382,23 @@ class AIProvidersEndpoint(BaseAPIView):
         if provider_type not in VALID_PROVIDER_TYPES:
             return _no_store({"error": "Invalid provider_type."}, status.HTTP_400_BAD_REQUEST)
 
+        raw_proxy = request.data.get("proxy_url")
+        if raw_proxy is not None and not isinstance(raw_proxy, str):
+            return _no_store({"error": "proxy_url must be a string."}, status.HTTP_400_BAD_REQUEST)
+        clear_proxy = request.data.get("clear_proxy_url") is True
+
         try:
-            base_url = validate_ai_base_url(str(request.data.get("base_url") or ""), resolve_dns=True)
+            has_raw_proxy = (
+                not clear_proxy
+                and isinstance(raw_proxy, str)
+                and raw_proxy.strip()
+                and raw_proxy != MASKED_SECRET_PLACEHOLDER
+            )
+            proxy_candidate = validate_ai_proxy_url(raw_proxy) if has_raw_proxy else ""
+            base_url = validate_ai_base_url(
+                str(request.data.get("base_url") or ""),
+                resolve_dns=not bool(proxy_candidate),
+            )
             tags = validate_tags(request.data.get("tags"))
             default_headers = validate_default_headers(request.data.get("default_headers"))
         except ValueError as exc:
@@ -369,7 +407,7 @@ class AIProvidersEndpoint(BaseAPIView):
         description = str(request.data.get("description") or "").strip()[:4000]
         is_active = bool(request.data.get("is_active", True))
 
-        provider = AIProvider.objects.create(
+        provider = AIProvider(
             name=name,
             provider_type=provider_type,
             base_url=base_url,
@@ -380,12 +418,37 @@ class AIProvidersEndpoint(BaseAPIView):
             created_by=request.user,
             updated_by=request.user,
         )
+        if proxy_candidate:
+            provider.set_proxy_url(proxy_candidate)
+        provider.save()
         return _no_store(serialize_provider(provider), status.HTTP_201_CREATED)
 
     def patch(self, request, pk):
         if not isinstance(request.data, dict):
             return _no_store({"error": "JSON object expected."}, status.HTTP_400_BAD_REQUEST)
         provider = get_object_or_404(AIProvider, pk=pk)
+
+        clear_proxy = request.data.get("clear_proxy_url") is True
+        has_proxy_field = "proxy_url" in request.data
+        raw_proxy = request.data.get("proxy_url") if has_proxy_field else None
+        if raw_proxy is not None and not isinstance(raw_proxy, str):
+            return _no_store({"error": "proxy_url must be a string."}, status.HTTP_400_BAD_REQUEST)
+
+        proxy_candidate: str | None = None
+        if clear_proxy:
+            has_effective_proxy = False
+        elif has_proxy_field and raw_proxy != MASKED_SECRET_PLACEHOLDER:
+            if raw_proxy and raw_proxy.strip():
+                try:
+                    proxy_candidate = validate_ai_proxy_url(raw_proxy)
+                except ValueError as exc:
+                    return _no_store({"error": str(exc)}, status.HTTP_400_BAD_REQUEST)
+                has_effective_proxy = True
+            else:
+                proxy_candidate = ""
+                has_effective_proxy = False
+        else:
+            has_effective_proxy = provider.has_proxy
 
         if "name" in request.data:
             name = str(request.data.get("name") or "").strip()
@@ -399,9 +462,16 @@ class AIProvidersEndpoint(BaseAPIView):
             provider.provider_type = provider_type
         if "base_url" in request.data:
             try:
-                provider.base_url = validate_ai_base_url(str(request.data.get("base_url") or ""), resolve_dns=True)
+                provider.base_url = validate_ai_base_url(
+                    str(request.data.get("base_url") or ""),
+                    resolve_dns=not has_effective_proxy,
+                )
             except ValueError as exc:
                 return _no_store({"error": str(exc)}, status.HTTP_400_BAD_REQUEST)
+        if clear_proxy:
+            provider.proxy_url_encrypted = ""
+        elif proxy_candidate is not None:
+            provider.set_proxy_url(proxy_candidate)
         if "description" in request.data:
             provider.description = str(request.data.get("description") or "").strip()[:4000]
         if "tags" in request.data:
@@ -632,6 +702,18 @@ class AIModelsEndpoint(BaseAPIView):
         if benchmark_mode not in VALID_BENCHMARK_MODES:
             return _no_store({"error": "benchmark_mode must be 'auto' or 'manual'."}, status.HTTP_400_BAD_REQUEST)
 
+        proxy_mode = str(request.data.get("proxy_mode") or AI_PROXY_MODE_INHERIT).strip()
+        if proxy_mode not in VALID_PROXY_MODES:
+            return _no_store(
+                {"error": "proxy_mode must be 'inherit', 'direct', or 'custom'."},
+                status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_proxy = request.data.get("proxy_url")
+        if raw_proxy is not None and not isinstance(raw_proxy, str):
+            return _no_store({"error": "proxy_url must be a string."}, status.HTTP_400_BAD_REQUEST)
+        clear_proxy = request.data.get("clear_proxy_url") is True
+
         try:
             input_modalities = normalize_input_modalities(request.data.get("input_modalities"))
             output_modalities = normalize_output_modalities(request.data.get("output_modalities"))
@@ -642,6 +724,15 @@ class AIModelsEndpoint(BaseAPIView):
             )
             if endpoint_mode == "manual" and not endpoint_path:
                 raise ValueError("endpoint_path is required when endpoint_mode is 'manual'.")
+            has_raw_proxy = (
+                not clear_proxy
+                and isinstance(raw_proxy, str)
+                and raw_proxy.strip()
+                and raw_proxy != MASKED_SECRET_PLACEHOLDER
+            )
+            proxy_candidate = validate_ai_proxy_url(raw_proxy) if has_raw_proxy else ""
+            if proxy_mode == AI_PROXY_MODE_CUSTOM and not proxy_candidate:
+                raise ValueError("proxy_url is required when proxy_mode is 'custom'.")
             tags = validate_tags(request.data.get("tags"))
             benchmarks = self._validate_benchmarks(request.data.get("benchmarks"))
             input_price = _parse_decimal(request.data.get("input_price_per_1m"), field_name="input_price_per_1m")
@@ -657,7 +748,7 @@ class AIModelsEndpoint(BaseAPIView):
         with transaction.atomic():
             if is_default:
                 AIModel.objects.filter(is_default=True).update(is_default=False)
-            model = AIModel.objects.create(
+            model = AIModel(
                 api_key=api_key,
                 name=name,
                 model_id=model_id,
@@ -665,6 +756,7 @@ class AIModelsEndpoint(BaseAPIView):
                 output_modalities=output_modalities,
                 endpoint_mode=endpoint_mode,
                 endpoint_path=endpoint_path,
+                proxy_mode=proxy_mode,
                 description=str(request.data.get("description") or "").strip()[:4000],
                 tags=tags,
                 input_price_per_1m=input_price,
@@ -678,6 +770,9 @@ class AIModelsEndpoint(BaseAPIView):
                 created_by=request.user,
                 updated_by=request.user,
             )
+            if proxy_mode == AI_PROXY_MODE_CUSTOM and proxy_candidate:
+                model.set_proxy_url(proxy_candidate)
+            model.save()
         return _no_store(serialize_model(model), status.HTTP_201_CREATED)
 
     def patch(self, request, pk):
@@ -727,6 +822,32 @@ class AIModelsEndpoint(BaseAPIView):
                 if model.endpoint_mode == "auto" and model.endpoint_path:
                     model.endpoint_path = ""
                     update_fields.append("endpoint_path")
+                explicit_proxy_mode = "proxy_mode" in request.data
+                if explicit_proxy_mode:
+                    pmode = str(request.data.get("proxy_mode") or "").strip()
+                    if pmode not in VALID_PROXY_MODES:
+                        raise ValueError("proxy_mode must be 'inherit', 'direct', or 'custom'.")
+                    model.proxy_mode = pmode
+                    update_fields.append("proxy_mode")
+                clear_proxy = request.data.get("clear_proxy_url") is True
+                if clear_proxy:
+                    model.proxy_url_encrypted = ""
+                    update_fields.append("proxy_url_encrypted")
+                    if model.proxy_mode == AI_PROXY_MODE_CUSTOM and not explicit_proxy_mode:
+                        model.proxy_mode = AI_PROXY_MODE_INHERIT
+                        update_fields.append("proxy_mode")
+                elif "proxy_url" in request.data:
+                    raw_proxy = request.data.get("proxy_url")
+                    if raw_proxy is not None and not isinstance(raw_proxy, str):
+                        raise ValueError("proxy_url must be a string.")
+                    if raw_proxy != MASKED_SECRET_PLACEHOLDER:
+                        model.set_proxy_url(raw_proxy or "")
+                        update_fields.append("proxy_url_encrypted")
+                if model.proxy_mode == AI_PROXY_MODE_CUSTOM and not model.proxy_url_encrypted:
+                    raise ValueError("proxy_url is required when proxy_mode is 'custom'.")
+                if model.proxy_mode != AI_PROXY_MODE_CUSTOM and model.proxy_url_encrypted:
+                    model.proxy_url_encrypted = ""
+                    update_fields.append("proxy_url_encrypted")
                 if "description" in request.data:
                     model.description = str(request.data.get("description") or "").strip()[:4000]
                     update_fields.append("description")

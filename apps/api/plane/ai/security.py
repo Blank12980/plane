@@ -27,6 +27,9 @@ MAX_AI_OUTPUT_IMAGES = 4
 MAX_SANITIZED_PAYLOAD_BYTES = 65536
 
 ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
+ALLOWED_AI_PROXY_SCHEMES = ("https", "http", "socks5", "socks5h")
+AI_PROXY_URL_MAX_LENGTH = 512
+URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^@\s/]+)@")
 
 BLOCKED_DEFAULT_HEADER_NAMES = frozenset(
     {
@@ -65,6 +68,7 @@ SENSITIVE_KEY_FRAGMENTS = (
     "bearer",
     "private_key",
     "credential",
+    "proxy_url",
 )
 
 HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
@@ -314,6 +318,92 @@ def build_pinned_ai_session(hostname: str) -> requests.Session:
     return session
 
 
+def validate_ai_proxy_url(proxy_url: str) -> str:
+    """Validate and normalize an optional HTTPS/HTTP/SOCKS5 proxy URL for AI model requests.
+
+    Allows loopback and private/Docker addresses for local sidecar proxies while blocking
+    cloud metadata/link-local addresses, control characters, query strings, and unsupported schemes.
+    """
+    if not isinstance(proxy_url, str):
+        raise ValueError("Proxy URL must be a string.")
+    cleaned = proxy_url.strip()
+    if not cleaned:
+        raise ValueError("Proxy URL is required.")
+    if len(cleaned) > AI_PROXY_URL_MAX_LENGTH:
+        raise ValueError(f"Proxy URL must be {AI_PROXY_URL_MAX_LENGTH} characters or fewer.")
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise ValueError("Proxy URL must not contain whitespace or control characters.")
+
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ALLOWED_AI_PROXY_SCHEMES:
+        raise ValueError("Proxy URL must use https://, http://, socks5://, or socks5h://.")
+    if parsed.params or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+        raise ValueError("Proxy URL must not contain a path, query parameters, or fragment.")
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise ValueError("Proxy URL must include a valid hostname.")
+    if (
+        hostname in ALWAYS_BLOCKED_HOSTNAMES
+        or hostname.endswith(".metadata.google.internal")
+        or hostname.endswith(".internal.metadata")
+    ):
+        raise ValueError("Metadata hostnames are not allowed for proxy.")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid port in proxy URL.") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Port in proxy URL must be between 1 and 65535.")
+
+    try:
+        ip_literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None and _is_always_blocked_ip(ip_literal):
+        raise ValueError("Link-local, metadata, multicast, or unspecified IP addresses are not allowed for proxy.")
+
+    normalized = scheme + cleaned[len(parsed.scheme) :]
+    if parsed.path == "/" and normalized.endswith("/"):
+        normalized = normalized[:-1]
+    return normalized
+
+
+def mask_ai_proxy_url(proxy_url: str | None) -> str:
+    """Return a masked display proxy URL (hiding username/password while keeping scheme/host/port)."""
+    if not proxy_url or not isinstance(proxy_url, str) or not proxy_url.strip():
+        return ""
+    try:
+        parsed = urlparse(proxy_url.strip())
+        hostname = (parsed.hostname or "").strip()
+        port = parsed.port
+    except ValueError:
+        return "••••••••"
+    if not parsed.scheme or not hostname:
+        return "••••••••"
+    scheme = parsed.scheme.lower()
+    host_display = f"[{hostname}]" if ":" in hostname else hostname
+    port_suffix = f":{port}" if port is not None else ""
+    if parsed.username is not None or parsed.password is not None:
+        return f"{scheme}://••••••@{host_display}{port_suffix}"
+    return f"{scheme}://{host_display}{port_suffix}"
+
+
+def redact_proxy_credentials(text: str) -> str:
+    """Strip embedded userinfo credentials (user:pass@) from proxy URLs in error messages or logs."""
+    return URL_CREDENTIALS_RE.sub(r"\1[REDACTED]@", str(text or ""))
+
+
+def _to_requests_proxy_url(proxy_url: str) -> str:
+    """Force remote DNS resolution (socks5h://) for SOCKS5 proxies."""
+    if proxy_url.lower().startswith("socks5://"):
+        return "socks5h://" + proxy_url[len("socks5://") :]
+    return proxy_url
+
+
 def pinned_http_post(
     url: str,
     *,
@@ -321,8 +411,37 @@ def pinned_http_post(
     json_payload: dict[str, Any],
     timeout: tuple[int, int] | int = (10, 60),
     allow_private_override: bool = True,
+    proxy_url: str | None = None,
 ) -> requests.Response:
-    """Resolve DNS once, validate every IP, and POST directly to the pinned IP with TLS SNI & trust_env=False."""
+    """POST to an upstream AI provider URL with DNS pinning (direct) or isolated per-request proxy."""
+    cleaned_proxy = (proxy_url or "").strip() if isinstance(proxy_url, str) else ""
+    if cleaned_proxy:
+        validated_proxy = validate_ai_proxy_url(cleaned_proxy)
+        clean_url, _hostname, _ips = resolve_and_validate_ai_url(
+            url,
+            resolve_dns=False,
+            allow_private_override=allow_private_override,
+            https_only=False,
+            allow_query=True,
+        )
+        transport_proxy = _to_requests_proxy_url(validated_proxy)
+        session = requests.Session()
+        session.trust_env = False
+        proxies = {"http": transport_proxy, "https": transport_proxy}
+        try:
+            return session.post(
+                clean_url,
+                headers=dict(headers),
+                json=json_payload,
+                timeout=timeout,
+                stream=True,
+                allow_redirects=False,
+                proxies=proxies,
+            )
+        except Exception:
+            session.close()
+            raise
+
     clean_url, hostname, validated_ips = resolve_and_validate_ai_url(
         url,
         resolve_dns=True,
@@ -368,12 +487,13 @@ def validate_api_secret(raw_secret: str) -> str:
 
 
 def redact_ai_secret(text: str, raw_secret: str | None = None) -> str:
-    """Remove any exact occurrence of raw_secret and common AI API key / Bearer token patterns."""
+    """Remove any exact occurrence of raw_secret, proxy credentials, and common AI API key / Bearer patterns."""
     if not text:
         return ""
     out = str(text)
     if raw_secret and len(raw_secret) >= 6:
         out = out.replace(raw_secret, "[REDACTED]")
+    out = redact_proxy_credentials(out)
     out = KNOWN_SECRET_PATTERNS_RE.sub("[REDACTED]", out)
     return out
 
@@ -551,29 +671,48 @@ def decode_base64_image(raw_value: str) -> tuple[bytes, str]:
     return validate_image_bytes(decoded)
 
 
-def safe_fetch_remote_image(url: str, *, timeout: int = 15) -> tuple[bytes, str]:
-    """Fetch an HTTPS remote image (e.g., DALL-E temporary URL) using DNS pinning, no redirects,
-    no env proxies, hard wall-clock deadline, size cap, and raster magic-byte validation."""
-    clean_url, hostname, validated_ips = resolve_and_validate_ai_url(
-        url,
-        resolve_dns=True,
-        allow_private_override=False,
-        https_only=True,
-        allow_query=True,
-    )
-    if not validated_ips:
-        raise ValueError("Could not resolve public IP for remote image.")
+def safe_fetch_remote_image(url: str, *, timeout: int = 15, proxy_url: str | None = None) -> tuple[bytes, str]:
+    """Fetch an HTTPS remote image (e.g., DALL-E temporary URL) with no redirects, no env proxies,
+    hard wall-clock deadline, size cap, and raster magic-byte validation (via DNS pinning or explicit proxy)."""
+    cleaned_proxy = (proxy_url or "").strip() if isinstance(proxy_url, str) else ""
+    if cleaned_proxy:
+        validated_proxy = validate_ai_proxy_url(cleaned_proxy)
+        clean_url, _hostname, _ips = resolve_and_validate_ai_url(
+            url,
+            resolve_dns=False,
+            allow_private_override=False,
+            https_only=True,
+            allow_query=True,
+        )
+        session = requests.Session()
+        session.trust_env = False
+        req_url = clean_url
+        req_headers = {"Accept": "image/*"}
+        req_proxies: dict[str, str] | None = {"https": _to_requests_proxy_url(validated_proxy)}
+    else:
+        clean_url, hostname, validated_ips = resolve_and_validate_ai_url(
+            url,
+            resolve_dns=True,
+            allow_private_override=False,
+            https_only=True,
+            allow_query=True,
+        )
+        if not validated_ips:
+            raise ValueError("Could not resolve public IP for remote image.")
+        req_url, host_header = _rewrite_url_to_pinned_ip(clean_url, validated_ips[0])
+        session = build_pinned_ai_session(hostname)
+        req_headers = {"Host": host_header, "Accept": "image/*"}
+        req_proxies = None
 
-    pinned_url, host_header = _rewrite_url_to_pinned_ip(clean_url, validated_ips[0])
     deadline = time.monotonic() + timeout
-    session = build_pinned_ai_session(hostname)
     try:
         response = session.get(
-            pinned_url,
-            headers={"Host": host_header, "Accept": "image/*"},
+            req_url,
+            headers=req_headers,
             timeout=(min(10, timeout), timeout),
             stream=True,
             allow_redirects=False,
+            proxies=req_proxies,
         )
         try:
             if 300 <= response.status_code < 400:

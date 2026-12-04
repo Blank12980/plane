@@ -3,6 +3,8 @@
 # See the LICENSE file for details.
 
 import base64
+from unittest.mock import MagicMock, patch
+
 import pytest
 
 from plane.ai.endpoints import (
@@ -14,10 +16,14 @@ from plane.ai.endpoints import (
 )
 from plane.ai.security import (
     decode_base64_image,
+    mask_ai_proxy_url,
+    pinned_http_post,
     redact_ai_secret,
+    safe_fetch_remote_image,
     sanitize_ai_headers,
     sanitize_ai_payload,
     validate_ai_base_url,
+    validate_ai_proxy_url,
     validate_api_secret,
     validate_default_headers,
     validate_endpoint_path,
@@ -221,3 +227,108 @@ class TestAIModalitiesAndEndpoints:
             endpoint_path="/v2/infer",
         )
         assert url == "https://ai.example.com/v2/infer" and path == "/v2/infer"
+
+
+class TestAIProxySecurityAndTransport:
+    def test_proxy_url_validation_masking_and_redaction(self):
+        assert validate_ai_proxy_url("HTTPS://u:p@proxy.example.com:8443/") == "https://u:p@proxy.example.com:8443"
+        assert validate_ai_proxy_url("http://127.0.0.1:8080") == "http://127.0.0.1:8080"
+        assert validate_ai_proxy_url("socks5://xray:1080") == "socks5://xray:1080"
+        assert validate_ai_proxy_url("socks5h://u:p@[::1]:1080") == "socks5h://u:p@[::1]:1080"
+
+        for bad in (
+            "",
+            "ftp://proxy.example.com:21",
+            "socks4://127.0.0.1:1080",
+            "https://proxy.example.com/path",
+            "https://proxy.example.com?q=1",
+            "https://proxy.example.com#frag",
+            "https://169.254.169.254:8080",
+            "http://metadata.google.internal:8080",
+            "http://proxy.example.com:0",
+            "http://proxy.example.com:70000",
+            "http://proxy.example.com\nX: 1",
+        ):
+            with pytest.raises(ValueError):
+                validate_ai_proxy_url(bad)
+
+        assert mask_ai_proxy_url("socks5://alice:s3cr3t@proxy.example.com:1080") == "socks5://••••••@proxy.example.com:1080"
+        assert mask_ai_proxy_url("https://proxy.example.com:8443") == "https://proxy.example.com:8443"
+        assert mask_ai_proxy_url("socks5h://[::1]:1080") == "socks5h://[::1]:1080"
+        assert mask_ai_proxy_url("") == ""
+
+        err = redact_ai_secret(
+            "ProxyError: socks5h://alice:topsecret@proxy.test:1080 failed with sk-secret-1234567890",
+            raw_secret="sk-secret-1234567890",
+        )
+        assert "topsecret" not in err
+        assert "sk-secret-1234567890" not in err
+        assert "socks5h://[REDACTED]@proxy.test:1080" in err
+
+        sanitized = sanitize_ai_payload({"proxy_url": "https://alice:topsecret@proxy.test:8443"})
+        assert sanitized["proxy_url"] == "[REDACTED]"
+
+    def test_pinned_http_post_and_image_fetch_with_proxy(self):
+        mock_resp = MagicMock(status_code=200)
+        mock_sess = MagicMock()
+        mock_sess.post.return_value = mock_resp
+
+        # SOCKS5 normalizes to socks5h://, keeps real hostname (no IP rewrite / no local DNS lookup), trust_env=False
+        with (
+            patch("plane.ai.security.socket.getaddrinfo", side_effect=AssertionError("must not resolve DNS locally")),
+            patch("plane.ai.security.requests.Session", return_value=mock_sess),
+        ):
+            resp = pinned_http_post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": "Bearer sk-123"},
+                json_payload={"model": "gpt-4o"},
+                proxy_url="socks5://u:p@127.0.0.1:1080",
+            )
+        assert resp is mock_resp
+        assert mock_sess.trust_env is False
+        assert mock_sess.post.call_args.args[0] == "https://api.openai.com/v1/chat/completions"
+        assert mock_sess.post.call_args.kwargs["proxies"] == {
+            "http": "socks5h://u:p@127.0.0.1:1080",
+            "https": "socks5h://u:p@127.0.0.1:1080",
+        }
+        assert mock_sess.post.call_args.kwargs["allow_redirects"] is False
+
+        # HTTPS proxy works and still blocks metadata upstream target
+        mock_sess.reset_mock()
+        with patch("plane.ai.security.requests.Session", return_value=mock_sess):
+            pinned_http_post(
+                "https://api.anthropic.com/v1/messages",
+                headers={"x-api-key": "k"},
+                json_payload={"model": "claude"},
+                proxy_url="https://u:p@proxy.example.com:8443",
+            )
+        assert mock_sess.post.call_args.kwargs["proxies"] == {
+            "http": "https://u:p@proxy.example.com:8443",
+            "https": "https://u:p@proxy.example.com:8443",
+        }
+
+        with pytest.raises(ValueError):
+            pinned_http_post(
+                "http://169.254.169.254/latest/meta-data",
+                headers={},
+                json_payload={},
+                proxy_url="https://proxy.example.com:8443",
+            )
+
+        # Remote output image fetch uses proxy when provided
+        img_resp = MagicMock(status_code=200)
+        img_resp.iter_content.return_value = [TINY_PNG]
+        img_sess = MagicMock()
+        img_sess.get.return_value = img_resp
+        with (
+            patch("plane.ai.security.socket.getaddrinfo", side_effect=AssertionError("must not resolve DNS locally")),
+            patch("plane.ai.security.requests.Session", return_value=img_sess),
+        ):
+            raw_bytes, mime = safe_fetch_remote_image(
+                "https://oaidalleapiprodscus.blob.core.windows.net/img.png",
+                proxy_url="socks5://u:p@127.0.0.1:1080",
+            )
+        assert raw_bytes == TINY_PNG
+        assert mime == "image/png"
+        assert img_sess.trust_env is False
+        assert img_sess.get.call_args.kwargs["proxies"] == {"https": "socks5h://u:p@127.0.0.1:1080"}

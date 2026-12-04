@@ -59,6 +59,7 @@ SENSITIVE_BODY_KEY_FRAGMENTS = (
     "password",
     "secret",
     "bot_token",
+    "proxy_url",
     "api_key",
     "apikey",
     "access_token",

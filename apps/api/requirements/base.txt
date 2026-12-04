@@ -75,3 +75,6 @@ nh3==0.2.18
 IMAPClient==3.0.1
 # managesieve client (server-side filters / auto-reply)
 sievelib==1.4.0
+# http client & socks5 proxy support (Telegram Bot API & AI models)
+requests==2.33.0
+PySocks==1.7.1

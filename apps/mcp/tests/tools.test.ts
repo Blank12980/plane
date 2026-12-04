@@ -732,4 +732,33 @@ describe("user settings, workspace admin, and instance superadmin tools", () => 
     expect(deletedWs.isError).toBe(false);
     expect(deletedWs.data.deleted).toBe(true);
   });
+
+  it("forwards Telegram Bot API proxy settings in superadmin Telegram tools", async () => {
+    const { client, api } = await connect({
+      "PATCH /instance/telegram/": ({ body }) => ({ settings: body }),
+      "POST /instance/telegram/verify/": ({ body }) => ({ ok: true, proxy_used: true, echo: body }),
+    });
+
+    const updated = await call(client, "update_telegram_settings", {
+      proxy_url: "socks5h://u:p@127.0.0.1:1080",
+      clear_proxy_url: false,
+    });
+    expect(updated.isError).toBe(false);
+    expect(api.calls.at(-1)).toMatchObject({
+      method: "PATCH",
+      path: "/instance/telegram/",
+      body: { proxy_url: "socks5h://u:p@127.0.0.1:1080", clear_proxy_url: false },
+    });
+
+    const verified = await call(client, "verify_telegram_bot", {
+      proxy_url: "https://proxy.example.com:8443",
+    });
+    expect(verified.isError).toBe(false);
+    expect(verified.data.proxy_used).toBe(true);
+    expect(api.calls.at(-1)).toMatchObject({
+      method: "POST",
+      path: "/instance/telegram/verify/",
+      body: { proxy_url: "https://proxy.example.com:8443" },
+    });
+  });
 });

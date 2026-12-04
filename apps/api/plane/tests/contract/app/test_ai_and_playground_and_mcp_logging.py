@@ -23,6 +23,7 @@ from plane.license.models import (
     Instance,
     InstanceAdmin,
 )
+from plane.license.utils.encryption import decrypt_data
 
 pytestmark = [pytest.mark.contract, pytest.mark.django_db]
 
@@ -345,3 +346,145 @@ def test_playground_diagnostics_and_notification_simulator(super_admin, create_u
     assert sim.status_code == 200
     assert sim.json()["will_deliver"] is False
     assert len(sim.json()["reasons"]) >= 1
+
+
+def test_ai_provider_and_model_proxy_inheritance_and_overrides(super_admin):
+    _, admin_client, _ = super_admin
+    prov_proxy = "socks5://prov_u:prov_secret@proxy.example.com:1080"
+    model_proxy = "https://mod_u:mod_secret@edge.example.com:8443"
+
+    # 1. Invalid proxy scheme rejected
+    bad_prov = admin_client.post(
+        "/api/instances/ai/providers/",
+        {"name": "Bad Proxy", "base_url": "https://api.openai.com/v1", "proxy_url": "ftp://proxy.example.com:21"},
+        format="json",
+    )
+    assert bad_prov.status_code == 400
+
+    # 2. Create provider with proxy (no local DNS lookup required when proxied)
+    with patch("plane.ai.security.socket.getaddrinfo", side_effect=AssertionError("must not resolve DNS locally")):
+        prov_resp = admin_client.post(
+            "/api/instances/ai/providers/",
+            {
+                "name": "OpenAI Proxied",
+                "provider_type": "openai",
+                "base_url": "https://api.openai.com/v1",
+                "proxy_url": prov_proxy,
+            },
+            format="json",
+        )
+    assert prov_resp.status_code == 201, prov_resp.content
+    prov_data = prov_resp.json()
+    assert prov_data["has_proxy"] is True
+    assert prov_data["proxy_url_masked"] == "socks5://••••••@proxy.example.com:1080"
+    assert "prov_secret" not in prov_resp.content.decode()
+    db_prov = AIProvider.objects.get(pk=prov_data["id"])
+    assert decrypt_data(db_prov.proxy_url_encrypted) == prov_proxy
+
+    key_resp = admin_client.post(
+        "/api/instances/ai/keys/",
+        {"provider_id": prov_data["id"], "name": "Key 1", "api_secret": "sk-proj-test-key-123456"},
+        format="json",
+    )
+    assert key_resp.status_code == 201
+    key_id = key_resp.json()["id"]
+
+    # 3. Custom mode without proxy_url fails
+    bad_model = admin_client.post(
+        "/api/instances/ai/models/",
+        {
+            "api_key_id": key_id,
+            "name": "Missing Custom Proxy",
+            "model_id": "gpt-4o",
+            "input_modalities": ["Text"],
+            "output_modalities": ["Text"],
+            "proxy_mode": "custom",
+        },
+        format="json",
+    )
+    assert bad_model.status_code == 400
+
+    # 4. Create model with default 'inherit' -> inherits provider proxy
+    model_resp = admin_client.post(
+        "/api/instances/ai/models/",
+        {
+            "api_key_id": key_id,
+            "name": "GPT-4o Inherit",
+            "model_id": "gpt-4o",
+            "input_modalities": ["Text"],
+            "output_modalities": ["Text"],
+        },
+        format="json",
+    )
+    assert model_resp.status_code == 201, model_resp.content
+    model_data = model_resp.json()
+    model_pk = model_data["id"]
+    assert model_data["proxy_mode"] == "inherit"
+    assert model_data["effective_proxy_source"] == "provider"
+    assert model_data["effective_proxy_masked"] == "socks5://••••••@proxy.example.com:1080"
+
+    def _mock_ok():
+        return _mock_stream_response(
+            200,
+            {
+                "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            },
+        )
+
+    # 4a. Execute via Playground -> passes provider proxy to pinned_http_post & logs masked proxy
+    with patch("plane.ai.gateway.pinned_http_post", return_value=_mock_ok()) as mock_post:
+        pg1 = admin_client.post("/api/instances/playground/ai/", {"model_id": model_pk, "prompt": "hi"}, format="json")
+    assert pg1.status_code == 200
+    assert mock_post.call_args.kwargs["proxy_url"] == prov_proxy
+    log1 = pg1.json()["log"]
+    assert log1["provider_info"]["proxy_source"] == "provider"
+    assert log1["provider_info"]["proxy_url_masked"] == "socks5://••••••@proxy.example.com:1080"
+
+    # 5. Override with model-level custom proxy
+    upd_custom = admin_client.patch(
+        f"/api/instances/ai/models/{model_pk}/",
+        {"proxy_mode": "custom", "proxy_url": model_proxy},
+        format="json",
+    )
+    assert upd_custom.status_code == 200
+    assert upd_custom.json()["effective_proxy_source"] == "model"
+    assert upd_custom.json()["effective_proxy_masked"] == "https://••••••@edge.example.com:8443"
+    assert "mod_secret" not in upd_custom.content.decode()
+
+    with patch("plane.ai.gateway.pinned_http_post", return_value=_mock_ok()) as mock_post:
+        pg2 = admin_client.post("/api/instances/playground/ai/", {"model_id": model_pk, "prompt": "hi"}, format="json")
+    assert pg2.status_code == 200
+    assert mock_post.call_args.kwargs["proxy_url"] == model_proxy
+    log2 = pg2.json()["log"]
+    assert log2["provider_info"]["proxy_source"] == "model"
+    assert log2["provider_info"]["proxy_url_masked"] == "https://••••••@edge.example.com:8443"
+
+    # 6. Override with 'direct' -> bypasses provider proxy and clears model proxy_url_encrypted
+    upd_direct = admin_client.patch(
+        f"/api/instances/ai/models/{model_pk}/",
+        {"proxy_mode": "direct"},
+        format="json",
+    )
+    assert upd_direct.status_code == 200
+    assert upd_direct.json()["effective_proxy_source"] == "direct"
+    assert upd_direct.json()["effective_proxy_masked"] == ""
+    db_model = AIModel.objects.get(pk=model_pk)
+    assert db_model.proxy_url_encrypted == ""
+
+    with patch("plane.ai.gateway.pinned_http_post", return_value=_mock_ok()) as mock_post:
+        pg3 = admin_client.post("/api/instances/playground/ai/", {"model_id": model_pk, "prompt": "hi"}, format="json")
+    assert pg3.status_code == 200
+    assert mock_post.call_args.kwargs["proxy_url"] is None
+    assert pg3.json()["log"]["provider_info"]["proxy_source"] == "direct"
+
+    # 7. Clear provider proxy
+    clr_prov = admin_client.patch(
+        f"/api/instances/ai/providers/{prov_data['id']}/",
+        {"clear_proxy_url": True},
+        format="json",
+    )
+    assert clr_prov.status_code == 200
+    assert clr_prov.json()["has_proxy"] is False
+    db_prov.refresh_from_db()
+    assert db_prov.proxy_url_encrypted == ""

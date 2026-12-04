@@ -24,6 +24,8 @@ class TelegramSettings(models.Model):
     enabled = models.BooleanField(default=False)
     # Fernet-encrypted BotFather API token; never exposed in plaintext in API responses.
     bot_token_encrypted = models.TextField(blank=True, default="")
+    # Fernet-encrypted optional HTTPS/HTTP/SOCKS5 proxy URL used exclusively for Telegram Bot API requests.
+    proxy_url_encrypted = models.TextField(blank=True, default="")
     # Public bot handle without leading '@' (populated via Telegram getMe).
     bot_username = models.CharField(max_length=128, blank=True, default="")
     bot_display_name = models.CharField(max_length=255, blank=True, default="")

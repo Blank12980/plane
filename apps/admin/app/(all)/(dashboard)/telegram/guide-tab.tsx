@@ -61,7 +61,29 @@ export function TelegramGuideTab() {
       </section>
 
       <section className="space-y-2">
-        <h3 className="text-14 font-medium text-primary">4. Команды бота</h3>
+        <h3 className="text-14 font-medium text-primary">4. Проксирование Telegram Bot API (HTTPS / SOCKS5)</h3>
+        <ul className="list-disc space-y-1 pl-5">
+          <li>
+            Если серверу недоступен прямой выход к <code>https://api.telegram.org</code>, на вкладке «Бот и подключение»
+            можно указать прокси (<code>https://</code>, <code>http://</code>, <code>socks5://</code> или{" "}
+            <code>socks5h://</code>, с логином/паролем или без).
+          </li>
+          <li>
+            Прокси применяется <strong>исключительно</strong> к исходящим запросам Telegram Bot API и не влияет на SMTP,
+            AI-провайдеры, вебхуки или другие интеграции Gizmo.
+          </li>
+          <li>
+            Для <code>socks5://</code> резолвинг DNS автоматически выполняется на стороне прокси (
+            <code>socks5h://</code>
+            ). В режиме Long Polling вся работа бота идёт полностью через прокси; в режиме Webhook проксируется
+            регистрация/отправка сообщений, но сам Telegram по-прежнему должен иметь доступ к вашему публичному HTTPS
+            Webhook URL.
+          </li>
+        </ul>
+      </section>
+
+      <section className="space-y-2">
+        <h3 className="text-14 font-medium text-primary">5. Команды бота</h3>
         <ul className="list-disc space-y-1 pl-5">
           <li>
             <code>/start &lt;token&gt;</code> — привязка аккаунта Gizmo

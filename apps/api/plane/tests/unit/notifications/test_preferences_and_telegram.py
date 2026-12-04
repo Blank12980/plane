@@ -4,9 +4,11 @@
 
 from datetime import datetime, timezone as dt_timezone
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 import uuid
 
 import pytest
+import requests
 from rest_framework import serializers
 
 from plane.middleware.logger import _sanitize_body, _sanitize_headers
@@ -18,9 +20,15 @@ from plane.notifications.preferences import (
     validate_and_merge_channel_preferences,
 )
 from plane.notifications.telegram_client import (
+    TelegramAPIError,
+    TelegramBotClient,
     is_valid_bot_token_format,
     mask_bot_token,
+    mask_proxy_url,
     redact_bot_token,
+    redact_proxy_credentials,
+    redact_telegram_secrets,
+    validate_proxy_url,
 )
 from plane.notifications.telegram_service import (
     format_issue_telegram_message,
@@ -208,7 +216,105 @@ def test_webhook_url_ssrf_and_header_and_log_sanitization():
     assert "Bearer xyz" not in sanitized_hdrs
     assert "update_smtp_settings" in sanitized_hdrs
 
-    sanitized_body = _sanitize_body('{"email_host":"smtp.test","email_host_password":"s3cr3t","bot_token":"123:abc"}')
+    sanitized_body = _sanitize_body(
+        '{"email_host":"smtp.test","email_host_password":"s3cr3t","bot_token":"123:abc","proxy_url":"socks5h://u:p@1.2.3.4:1080"}'
+    )
     assert "s3cr3t" not in sanitized_body
     assert "123:abc" not in sanitized_body
+    assert "u:p" not in sanitized_body
     assert "smtp.test" in sanitized_body
+
+
+@pytest.mark.unit
+def test_telegram_proxy_validation_masking_and_redaction():
+    # Valid HTTPS, HTTP, SOCKS5, and SOCKS5h URLs (including local/Docker sidecar proxies & IPv6)
+    assert validate_proxy_url("HTTPS://user:pass@proxy.example.com:8443/") == "https://user:pass@proxy.example.com:8443"
+    assert validate_proxy_url("http://127.0.0.1:8080") == "http://127.0.0.1:8080"
+    assert validate_proxy_url("socks5://xray:1080") == "socks5://xray:1080"
+    assert validate_proxy_url("socks5h://alice:s3cr3t@[::1]:1080") == "socks5h://alice:s3cr3t@[::1]:1080"
+
+    # Invalid schemes, metadata endpoints, paths/queries, bad ports, or control chars are rejected
+    for bad_proxy in (
+        "",
+        "ftp://proxy.example.com:21",
+        "socks4://127.0.0.1:1080",
+        "https://proxy.example.com/path",
+        "https://proxy.example.com?a=1",
+        "https://proxy.example.com#frag",
+        "https://169.254.169.254:8080",
+        "http://metadata.google.internal:8080",
+        "http://proxy.example.com:0",
+        "http://proxy.example.com:99999",
+        "http://proxy.example.com\nX-Inject: 1",
+    ):
+        with pytest.raises(ValueError):
+            validate_proxy_url(bad_proxy)
+
+    assert mask_proxy_url("socks5h://alice:s3cr3t@proxy.example.com:1080") == "socks5h://••••••@proxy.example.com:1080"
+    assert mask_proxy_url("https://proxy.example.com:8443") == "https://proxy.example.com:8443"
+    assert mask_proxy_url("socks5://[::1]:1080") == "socks5://[::1]:1080"
+    assert mask_proxy_url("") == ""
+
+    raw_err = "ProxyError: socks5h://alice:top_secret@proxy.test:1080 failed for https://api.telegram.org/bot123456:AAEhBOweik6ad9r_QXMENQjCr1234567890/getMe"
+    assert "top_secret" not in redact_proxy_credentials(raw_err)
+    scrubbed = redact_telegram_secrets(raw_err)
+    assert "top_secret" not in scrubbed
+    assert "AAEhBOweik" not in scrubbed
+
+    api_err = TelegramAPIError(raw_err, status_code=502)
+    assert "top_secret" not in api_err.description
+    assert "AAEhBOweik" not in api_err.description
+
+
+@pytest.mark.unit
+def test_telegram_bot_client_uses_isolated_per_client_proxy():
+    token = "123456789:AAEhBOweik6ad9r_QXMENQjCr1234567890"
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.ok = True
+    mock_resp.json.return_value = {"ok": True, "result": {"id": 1, "username": "gizmo_bot"}}
+
+    mock_session = MagicMock()
+    mock_session.__enter__.return_value = mock_session
+    mock_session.__exit__.return_value = False
+    mock_session.post.return_value = mock_resp
+
+    # 1. SOCKS5 normalizes to socks5h:// (remote DNS) and sets trust_env=False
+    with patch("plane.notifications.telegram_client.requests.Session", return_value=mock_session):
+        client = TelegramBotClient(token, proxy_url="socks5://u:p@127.0.0.1:1080")
+        assert client.uses_proxy is True
+        me = client.get_me()
+    assert me["username"] == "gizmo_bot"
+    assert mock_session.trust_env is False
+    assert mock_session.post.call_args.kwargs["proxies"] == {"https": "socks5h://u:p@127.0.0.1:1080"}
+    assert mock_session.post.call_args.kwargs["allow_redirects"] is False
+
+    # 2. HTTPS proxy passes as https://
+    mock_session.reset_mock()
+    with patch("plane.notifications.telegram_client.requests.Session", return_value=mock_session):
+        client = TelegramBotClient(token, proxy_url="https://u:p@proxy.example.com:8443")
+        client.get_me()
+    assert mock_session.post.call_args.kwargs["proxies"] == {"https": "https://u:p@proxy.example.com:8443"}
+
+    # 3. Direct mode passes proxies=None and still disables trust_env
+    mock_session.reset_mock()
+    with patch("plane.notifications.telegram_client.requests.Session", return_value=mock_session):
+        client = TelegramBotClient(token)
+        assert client.uses_proxy is False
+        client.get_me()
+    assert mock_session.post.call_args.kwargs["proxies"] is None
+
+    # 4. ProxyError redacts credentials; InvalidSchema for socks gives clear PySocks error
+    mock_session.post.side_effect = requests.exceptions.ProxyError("Cannot connect to socks5h://user:secretpass@127.0.0.1:1080")
+    with patch("plane.notifications.telegram_client.requests.Session", return_value=mock_session):
+        with pytest.raises(TelegramAPIError) as exc_info:
+            TelegramBotClient(token, proxy_url="socks5://user:secretpass@127.0.0.1:1080").get_me()
+    assert exc_info.value.status_code == 502
+    assert "secretpass" not in exc_info.value.description
+
+    mock_session.post.side_effect = requests.exceptions.InvalidSchema("Missing dependencies for SOCKS support.")
+    with patch("plane.notifications.telegram_client.requests.Session", return_value=mock_session):
+        with pytest.raises(TelegramAPIError) as socks_exc:
+            TelegramBotClient(token, proxy_url="socks5://127.0.0.1:1080").get_me()
+    assert socks_exc.value.status_code == 500
+    assert "PySocks" in socks_exc.value.description

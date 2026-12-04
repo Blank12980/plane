@@ -122,7 +122,7 @@ export const instanceAdminTools = [
   defineTool({
     name: "get_telegram_settings",
     title: "Get Telegram bot & notification settings",
-    description: `Returns Telegram bot settings (token always masked), delivery mode, webhook status, notification policy, and 24h stats. ${superAdminNote}`,
+    description: `Returns Telegram bot settings (token and proxy URL always masked), delivery mode, webhook status, notification policy, and 24h stats. ${superAdminNote}`,
     scope: "instance:admin",
     input: {},
     annotations: READ_ONLY,
@@ -137,6 +137,14 @@ export const instanceAdminTools = [
       enabled: z.boolean().optional(),
       bot_token: z.string().max(256).optional().describe("Write-only @BotFather token; verified and encrypted"),
       clear_bot_token: z.boolean().optional(),
+      proxy_url: z
+        .string()
+        .max(512)
+        .optional()
+        .describe(
+          "Write-only HTTPS/HTTP/SOCKS5 proxy URL used exclusively for Telegram Bot API (https://, http://, socks5://, socks5h://); encrypted at rest"
+        ),
+      clear_proxy_url: z.boolean().optional(),
       delivery_mode: z.enum(["webhook", "polling"]).optional(),
       default_user_enabled: z
         .boolean()
@@ -154,6 +162,8 @@ export const instanceAdminTools = [
         "enabled",
         "bot_token",
         "clear_bot_token",
+        "proxy_url",
+        "clear_proxy_url",
         "delivery_mode",
         "default_user_enabled",
         "allow_user_linking",
@@ -172,14 +182,25 @@ export const instanceAdminTools = [
   defineTool({
     name: "verify_telegram_bot",
     title: "Verify Telegram bot connectivity",
-    description: `Checks the saved (or provided) Telegram bot token against Telegram's getMe and getWebhookInfo APIs (updates cached bot username/name when verifying the saved token). ${superAdminNote}`,
+    description: `Checks the saved (or provided) Telegram bot token and optional proxy against Telegram's getMe and getWebhookInfo APIs (updates cached bot username/name when verifying the saved token). ${superAdminNote}`,
     scope: "instance:admin",
     input: {
       bot_token: z.string().max(256).optional(),
+      proxy_url: z
+        .string()
+        .max(512)
+        .optional()
+        .describe("Optional candidate HTTPS/HTTP/SOCKS5 proxy URL to test before saving"),
+      clear_proxy_url: z.boolean().optional().describe("If true, test direct connection without saved proxy"),
     },
     annotations: { ...IDEMPOTENT_WRITE, openWorldHint: true },
-    run: async (args, ctx) =>
-      ctx.api.post("/instance/telegram/verify/", args.bot_token ? { bot_token: args.bot_token } : {}),
+    run: async (args, ctx) => {
+      const body: Record<string, unknown> = {};
+      if (args.bot_token) body.bot_token = args.bot_token;
+      if (args.proxy_url) body.proxy_url = args.proxy_url;
+      if (args.clear_proxy_url) body.clear_proxy_url = true;
+      return ctx.api.post("/instance/telegram/verify/", body);
+    },
   }),
   defineTool({
     name: "manage_telegram_webhook",

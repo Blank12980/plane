@@ -25,6 +25,7 @@ from plane.ai.security import (
     MAX_AI_RESPONSE_BYTES,
     MAX_TOTAL_INPUT_IMAGE_BYTES,
     decode_base64_image,
+    mask_ai_proxy_url,
     pinned_http_post,
     redact_ai_secret,
     safe_fetch_remote_image,
@@ -773,6 +774,8 @@ def execute_ai_request(
 
     api_key = ai_model.api_key
     provider = api_key.provider
+    effective_proxy_url, proxy_source = ai_model.resolve_effective_proxy()
+    proxy_masked = mask_ai_proxy_url(effective_proxy_url) if effective_proxy_url else ""
     params = dict(params or {})
     normalized_messages = _normalize_prompt_messages(prompt, messages, system_prompt=system_prompt)
     sanitized_tools = sanitize_ai_payload(tools or [])
@@ -796,6 +799,8 @@ def execute_ai_request(
         provider_name=provider.name,
         provider_type=provider.provider_type,
         provider_base_url=provider.base_url,
+        proxy_source=proxy_source,
+        proxy_url_masked=proxy_masked,
         api_key_name=api_key.name,
         api_key_hint=api_key.secret_hint,
         model_name=ai_model.name,
@@ -909,6 +914,7 @@ def execute_ai_request(
                 json_payload=payload,
                 timeout=(10, timeout),
                 allow_private_override=True,
+                proxy_url=effective_proxy_url or None,
             )
             del payload
             try:
@@ -962,6 +968,21 @@ def execute_ai_request(
             log.provider_ms = _ms(time.monotonic() - http_start)
             log.status = AI_LOG_STATUS_ERROR
             log.error_message = "Invalid upstream request header (check API key and provider default headers)."
+            log.total_ms = _ms(time.monotonic() - total_start)
+            latencies["provider_ms"] = log.provider_ms
+            latencies["total_ms"] = log.total_ms
+            log.latencies_breakdown = latencies
+            log.save()
+            return log
+        except requests.exceptions.InvalidSchema as exc:
+            log.provider_ms = _ms(time.monotonic() - http_start)
+            log.status = AI_LOG_STATUS_ERROR
+            if "socks" in str(exc).lower():
+                log.error_message = "SOCKS5 proxy support requires the PySocks package."
+            else:
+                log.error_message = redact_ai_secret(f"Upstream proxy schema error: {exc}", raw_secret=raw_secret)[
+                    :2000
+                ]
             log.total_ms = _ms(time.monotonic() - total_start)
             latencies["provider_ms"] = log.provider_ms
             latencies["total_ms"] = log.total_ms
@@ -1058,7 +1079,10 @@ def execute_ai_request(
                 elif cand.get("b64"):
                     img_bytes, img_mime = decode_base64_image(str(cand["b64"]))
                 elif cand.get("url"):
-                    img_bytes, img_mime = safe_fetch_remote_image(str(cand["url"]))
+                    img_bytes, img_mime = safe_fetch_remote_image(
+                        str(cand["url"]),
+                        proxy_url=effective_proxy_url or None,
+                    )
                 else:
                     continue
                 asset = _save_media_asset(

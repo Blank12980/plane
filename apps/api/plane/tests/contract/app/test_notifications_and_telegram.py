@@ -10,7 +10,7 @@ from rest_framework.test import APIClient
 from plane.db.models import TelegramLinkToken, User, UserNotificationPreference, UserTelegramLink
 from plane.license.api.serializers.configuration import MASKED_SECRET_VALUE
 from plane.license.models import Instance, InstanceAdmin, InstanceConfiguration, TelegramSettings
-from plane.license.utils.encryption import encrypt_data
+from plane.license.utils.encryption import decrypt_data, encrypt_data
 from plane.notifications.telegram_service import (
     ensure_webhook_secret,
     hash_link_token,
@@ -184,6 +184,79 @@ def test_instance_configuration_masks_encrypted_secrets(create_user):
     )
     assert patch_res.status_code == 200
     cfg.refresh_from_db()
-    from plane.license.utils.encryption import decrypt_data
 
     assert decrypt_data(cfg.value) == "super-secret-smtp-pass"
+
+
+@pytest.mark.contract
+@pytest.mark.django_db
+def test_god_mode_telegram_proxy_settings_and_verify(create_user):
+    instance = Instance.objects.create(instance_name="Test", instance_id="inst-tg-proxy", current_version="1.2.3")
+    InstanceAdmin.objects.create(instance=instance, user=create_user, role=20)
+
+    admin_client = APIClient()
+    admin_client.force_authenticate(user=create_user)
+
+    token = "123456789:AAEhBOweik6ad9r_QXMENQjCr1234567890"
+    proxy = "socks5://proxy_user:proxy_secret_pw@127.0.0.1:1080"
+
+    # Invalid proxy scheme is rejected with 400
+    bad_res = admin_client.patch(
+        "/api/instances/telegram/",
+        {"proxy_url": "ftp://127.0.0.1:21"},
+        format="json",
+    )
+    assert bad_res.status_code == 400
+
+    # Save bot_token + proxy_url together: verification uses the supplied proxy_url
+    init_calls = []
+
+    def fake_get_me(self):
+        init_calls.append(self._proxy_url)
+        return {"id": 42, "username": "gizmo_proxy_bot", "first_name": "Gizmo Proxy Bot", "can_join_groups": False}
+
+    with (
+        patch("plane.notifications.telegram_client.TelegramBotClient.get_me", autospec=True, side_effect=fake_get_me),
+        patch(
+            "plane.notifications.telegram_client.TelegramBotClient.get_webhook_info",
+            return_value={"url": "", "pending_update_count": 0, "last_error_message": ""},
+        ),
+    ):
+        save_res = admin_client.patch(
+            "/api/instances/telegram/",
+            {"bot_token": token, "proxy_url": proxy, "enabled": True},
+            format="json",
+        )
+        assert save_res.status_code == 200
+        assert init_calls == [proxy]
+        body = save_res.json()
+        assert body["settings"]["has_proxy"] is True
+        assert body["settings"]["proxy_url_masked"] == "socks5://••••••@127.0.0.1:1080"
+        assert "proxy_secret_pw" not in save_res.content.decode()
+
+        tg = TelegramSettings.load()
+        assert decrypt_data(tg.proxy_url_encrypted) == proxy
+
+        # Verify endpoint supports candidate proxy_url and reports proxy_used=True
+        candidate_proxy = "https://cand_u:cand_pw@proxy.example.com:8443"
+        verify_res = admin_client.post(
+            "/api/instances/telegram/verify/",
+            {"proxy_url": candidate_proxy},
+            format="json",
+        )
+        assert verify_res.status_code == 200
+        assert verify_res.json()["proxy_used"] is True
+        assert init_calls[-1] == candidate_proxy
+        assert "cand_pw" not in verify_res.content.decode()
+
+    # Clear proxy_url removes encrypted proxy from DB
+    clear_res = admin_client.patch(
+        "/api/instances/telegram/",
+        {"clear_proxy_url": True},
+        format="json",
+    )
+    assert clear_res.status_code == 200
+    assert clear_res.json()["settings"]["has_proxy"] is False
+    assert clear_res.json()["settings"]["proxy_url_masked"] == ""
+    tg.refresh_from_db()
+    assert tg.proxy_url_encrypted == ""

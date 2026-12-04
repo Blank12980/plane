@@ -185,6 +185,19 @@ export function AIRequestLogInspector({ log }: Props) {
             <span className="text-tertiary">Base URL:</span> <code>{log.provider_info.base_url}</code>
           </div>
           <div>
+            <span className="text-tertiary">Прокси:</span>{" "}
+            {log.provider_info.proxy_url_masked ? (
+              <>
+                <code>{log.provider_info.proxy_url_masked}</code>{" "}
+                <span className="text-tertiary">
+                  ({log.provider_info.proxy_source === "model" ? "модель" : "провайдер"})
+                </span>
+              </>
+            ) : (
+              <span>Напрямую (без прокси)</span>
+            )}
+          </div>
+          <div>
             <span className="text-tertiary">API-ключ:</span> {log.provider_info.api_key_name}{" "}
             {log.provider_info.api_key_hint && (
               <code className="text-tertiary">({log.provider_info.api_key_hint})</code>

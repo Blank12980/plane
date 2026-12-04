@@ -28,12 +28,16 @@ export type TAIOutputModality =
 
 export type TAIEndpointMode = "auto" | "manual";
 export type TAIBenchmarkMode = "auto" | "manual";
+export type TAIProxyMode = "inherit" | "direct" | "custom";
+export type TAIProxySource = "model" | "provider" | "direct";
 
 export type TAIProvider = {
   id: string;
   name: string;
   provider_type: TAIProviderType;
   base_url: string;
+  has_proxy: boolean;
+  proxy_url_masked: string;
   description: string;
   tags: string[];
   default_headers: Record<string, string>;
@@ -47,6 +51,8 @@ export type TAIProviderPayload = {
   name: string;
   provider_type?: TAIProviderType;
   base_url: string;
+  proxy_url?: string;
+  clear_proxy_url?: boolean;
   description?: string;
   tags?: string[];
   default_headers?: Record<string, string>;
@@ -61,6 +67,8 @@ export type TAIAPIKey = {
     name: string;
     provider_type: TAIProviderType;
     base_url: string;
+    has_proxy: boolean;
+    proxy_url_masked: string;
   };
   name: string;
   description: string;
@@ -128,6 +136,8 @@ export type TAIModel = {
     provider_name: string;
     provider_type: TAIProviderType;
     base_url: string;
+    provider_has_proxy: boolean;
+    provider_proxy_url_masked: string;
   };
   name: string;
   model_id: string;
@@ -138,6 +148,11 @@ export type TAIModel = {
   resolved_endpoint: string;
   resolved_path: string;
   inferred_operation: string;
+  proxy_mode: TAIProxyMode;
+  has_proxy: boolean;
+  proxy_url_masked: string;
+  effective_proxy_source: TAIProxySource;
+  effective_proxy_masked: string;
   description: string;
   tags: string[];
   input_price_per_1m: string | null;
@@ -161,6 +176,9 @@ export type TAIModelPayload = {
   output_modalities: TAIOutputModality[];
   endpoint_mode?: TAIEndpointMode;
   endpoint_path?: string;
+  proxy_mode?: TAIProxyMode;
+  proxy_url?: string;
+  clear_proxy_url?: boolean;
   description?: string;
   tags?: string[];
   input_price_per_1m?: string | number | null;
@@ -201,6 +219,8 @@ export type TAIRequestLogSummary = {
     name: string;
     provider_type: string;
     base_url: string;
+    proxy_source: TAIProxySource;
+    proxy_url_masked: string;
     api_key_name: string;
     api_key_hint: string;
   };
@@ -275,6 +295,7 @@ export type TAIOverview = {
     output_modalities: TAIOutputModality[];
     endpoint_modes: Array<{ value: TAIEndpointMode; label: string }>;
     benchmark_modes: Array<{ value: TAIBenchmarkMode; label: string }>;
+    proxy_modes: Array<{ value: TAIProxyMode; label: string }>;
   };
   stats: {
     providers_total: number;

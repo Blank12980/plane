@@ -33,6 +33,8 @@ export function TelegramBotTab() {
   );
 
   const [botTokenInput, setBotTokenInput] = useState("");
+  const [proxyUrlInput, setProxyUrlInput] = useState("");
+  const [showProxyInput, setShowProxyInput] = useState(false);
   const [deliveryMode, setDeliveryMode] = useState<TTelegramDeliveryMode>("webhook");
   const [webhookUrlInput, setWebhookUrlInput] = useState("");
   const [verifyResult, setVerifyResult] = useState<TTelegramVerifyResult | null>(null);
@@ -86,13 +88,31 @@ export function TelegramBotTab() {
     try {
       const updated = await notificationsService.adminUpdateTelegramSettings({
         ...(botTokenInput.trim() ? { bot_token: botTokenInput.trim() } : {}),
+        ...(proxyUrlInput.trim() ? { proxy_url: proxyUrlInput.trim() } : {}),
         delivery_mode: deliveryMode,
       });
       await mutate(updated, false);
       setBotTokenInput("");
+      setProxyUrlInput("");
       setToast({ type: TOAST_TYPE.SUCCESS, title: "Сохранено", message: "Настройки бота обновлены." });
     } catch (err) {
       setToast({ type: TOAST_TYPE.ERROR, title: "Ошибка сохранения", message: errorMessage(err) });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const clearProxy = async () => {
+    if (!window.confirm("Удалить настройки прокси для Telegram Bot API?")) return;
+    setIsBusy(true);
+    try {
+      const updated = await notificationsService.adminUpdateTelegramSettings({ clear_proxy_url: true });
+      await mutate(updated, false);
+      setProxyUrlInput("");
+      setVerifyResult(null);
+      setToast({ type: TOAST_TYPE.SUCCESS, title: "Прокси удалён" });
+    } catch (err) {
+      setToast({ type: TOAST_TYPE.ERROR, title: "Ошибка", message: errorMessage(err) });
     } finally {
       setIsBusy(false);
     }
@@ -116,7 +136,10 @@ export function TelegramBotTab() {
   const verifyBot = async () => {
     setIsBusy(true);
     try {
-      const res = await notificationsService.adminVerifyTelegram(botTokenInput.trim() || undefined);
+      const res = await notificationsService.adminVerifyTelegram({
+        bot_token: botTokenInput.trim() || undefined,
+        proxy_url: proxyUrlInput.trim() || undefined,
+      });
       setVerifyResult(res);
       await mutate();
       setToast({
@@ -254,6 +277,45 @@ export function TelegramBotTab() {
           </span>
         </label>
 
+        {settings.has_proxy && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-layer-1 p-3 text-13">
+            <div>
+              <span className="text-secondary">Текущий прокси (только Bot API): </span>
+              <code className="font-medium text-primary">{settings.proxy_url_masked}</code>
+            </div>
+            <Button variant="ghost" size="sm" disabled={isBusy} onClick={() => void clearProxy()}>
+              Удалить прокси
+            </Button>
+          </div>
+        )}
+
+        <label className="block space-y-1 text-13">
+          <span className="block font-medium text-primary">
+            {settings.has_proxy
+              ? "Новый прокси для Telegram Bot API (оставьте пустым, чтобы не менять)"
+              : "Прокси для Telegram Bot API (HTTPS / SOCKS5, необязательно)"}
+          </span>
+          <div className="flex items-center gap-2">
+            <input
+              type={showProxyInput ? "text" : "password"}
+              value={proxyUrlInput}
+              onChange={(e) => setProxyUrlInput(e.target.value)}
+              placeholder="https://user:pass@proxy.example.com:8443 или socks5h://user:pass@1.2.3.4:1080"
+              autoComplete="off"
+              className="w-full rounded border border-subtle bg-surface-1 p-2 text-13"
+            />
+            <Button variant="secondary" size="sm" type="button" onClick={() => setShowProxyInput((prev) => !prev)}>
+              {showProxyInput ? "Скрыть" : "Показать"}
+            </Button>
+          </div>
+          <span className="block text-12 text-tertiary">
+            Используется <strong>только</strong> для исходящих запросов к Telegram Bot API (
+            <code>api.telegram.org</code>) и не затрагивает другие сервисы. Поддерживаются <code>https://</code>,{" "}
+            <code>http://</code>, <code>socks5://</code> и <code>socks5h://</code> (для SOCKS5 DNS-резолвинг
+            автоматически выполняется через прокси). Адрес и учётные данные шифруются (Fernet) в БД.
+          </span>
+        </label>
+
         <label className="block space-y-1 text-13">
           <span className="block font-medium text-primary">Режим приёма команд бота</span>
           <select
@@ -293,6 +355,9 @@ export function TelegramBotTab() {
             <div className="text-secondary">
               Webhook в Telegram: {verifyResult.webhook.url || "не установлен"} · Ожидающих обновлений:{" "}
               {verifyResult.webhook.pending_update_count}
+              {typeof verifyResult.proxy_used === "boolean"
+                ? ` · Прокси: ${verifyResult.proxy_used ? "используется" : "не используется (напрямую)"}`
+                : ""}
               {verifyResult.webhook.last_error_message ? ` · Ошибка: ${verifyResult.webhook.last_error_message}` : ""}
             </div>
           </div>

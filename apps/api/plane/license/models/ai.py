@@ -62,6 +62,15 @@ AI_BENCHMARK_MODES = (
     (AI_BENCHMARK_MODE_MANUAL, "Manual"),
 )
 
+AI_PROXY_MODE_INHERIT = "inherit"
+AI_PROXY_MODE_DIRECT = "direct"
+AI_PROXY_MODE_CUSTOM = "custom"
+AI_PROXY_MODES = (
+    (AI_PROXY_MODE_INHERIT, "Inherit from provider"),
+    (AI_PROXY_MODE_DIRECT, "Direct (no proxy)"),
+    (AI_PROXY_MODE_CUSTOM, "Custom proxy"),
+)
+
 AI_LOG_STATUS_SUCCESS = "success"
 AI_LOG_STATUS_ERROR = "error"
 AI_LOG_STATUS_TIMEOUT = "timeout"
@@ -103,6 +112,27 @@ def make_secret_hint(secret: str) -> str:
     return f"{prefix}••••{raw[-4:]}"
 
 
+def _set_encrypted_proxy_url(instance, raw_proxy_url: str) -> None:
+    from plane.ai.security import validate_ai_proxy_url
+
+    cleaned = (raw_proxy_url or "").strip() if isinstance(raw_proxy_url, str) else ""
+    if cleaned:
+        instance.proxy_url_encrypted = encrypt_data(validate_ai_proxy_url(cleaned))
+    else:
+        instance.proxy_url_encrypted = ""
+
+
+def _get_decrypted_proxy_url(instance) -> str:
+    return (decrypt_data(instance.proxy_url_encrypted) or "") if instance.proxy_url_encrypted else ""
+
+
+def _mask_encrypted_proxy_url(instance) -> str:
+    from plane.ai.security import mask_ai_proxy_url
+
+    raw = _get_decrypted_proxy_url(instance)
+    return mask_ai_proxy_url(raw) if raw else ""
+
+
 class AIProvider(models.Model):
     """Registered AI upstream provider (e.g., OpenAI, OpenRouter, Anthropic, Gemini, local vLLM/Ollama)."""
 
@@ -114,6 +144,7 @@ class AIProvider(models.Model):
         default=AI_PROVIDER_TYPE_OPENAI_COMPATIBLE,
     )
     base_url = models.CharField(max_length=1000)
+    proxy_url_encrypted = models.TextField(blank=True, default="")
     description = models.TextField(blank=True, default="")
     tags = models.JSONField(default=list, blank=True)
     default_headers = models.JSONField(default=dict, blank=True)
@@ -143,6 +174,20 @@ class AIProvider(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.provider_type})"
+
+    def set_proxy_url(self, raw_proxy_url: str) -> None:
+        _set_encrypted_proxy_url(self, raw_proxy_url)
+
+    def get_proxy_url(self) -> str:
+        return _get_decrypted_proxy_url(self)
+
+    @property
+    def has_proxy(self) -> bool:
+        return bool(self.proxy_url_encrypted)
+
+    @property
+    def proxy_url_masked(self) -> str:
+        return _mask_encrypted_proxy_url(self)
 
 
 class AIAPIKey(models.Model):
@@ -236,6 +281,8 @@ class AIModel(models.Model):
     output_modalities = models.JSONField(default=default_output_modalities)
     endpoint_mode = models.CharField(max_length=16, choices=AI_ENDPOINT_MODES, default=AI_ENDPOINT_MODE_AUTO)
     endpoint_path = models.CharField(max_length=500, blank=True, default="")
+    proxy_mode = models.CharField(max_length=16, choices=AI_PROXY_MODES, default=AI_PROXY_MODE_INHERIT)
+    proxy_url_encrypted = models.TextField(blank=True, default="")
     description = models.TextField(blank=True, default="")
     tags = models.JSONField(default=list, blank=True)
 
@@ -285,6 +332,31 @@ class AIModel(models.Model):
     def __str__(self):
         return f"{self.name} [{self.model_id}]"
 
+    def set_proxy_url(self, raw_proxy_url: str) -> None:
+        _set_encrypted_proxy_url(self, raw_proxy_url)
+
+    def get_proxy_url(self) -> str:
+        return _get_decrypted_proxy_url(self)
+
+    @property
+    def has_proxy(self) -> bool:
+        return bool(self.proxy_url_encrypted)
+
+    @property
+    def proxy_url_masked(self) -> str:
+        return _mask_encrypted_proxy_url(self)
+
+    def resolve_effective_proxy(self) -> tuple[str, str]:
+        """Return (decrypted_proxy_url, source) where source is 'model', 'provider', or 'direct'."""
+        if self.proxy_mode == AI_PROXY_MODE_DIRECT:
+            return "", "direct"
+        if self.proxy_mode == AI_PROXY_MODE_CUSTOM:
+            custom = self.get_proxy_url()
+            return (custom, "model") if custom else ("", "direct")
+        provider = getattr(getattr(self, "api_key", None), "provider", None)
+        prov_proxy = provider.get_proxy_url() if provider is not None else ""
+        return (prov_proxy, "provider") if prov_proxy else ("", "direct")
+
 
 class AIRequestLog(models.Model):
     """Comprehensive execution log for every AI request: prompts, images, tools, usage, costs, and multi-level latency."""
@@ -308,6 +380,8 @@ class AIRequestLog(models.Model):
     provider_name = models.CharField(max_length=255, blank=True, default="")
     provider_type = models.CharField(max_length=32, blank=True, default="")
     provider_base_url = models.CharField(max_length=1000, blank=True, default="")
+    proxy_source = models.CharField(max_length=16, blank=True, default="direct")
+    proxy_url_masked = models.CharField(max_length=512, blank=True, default="")
     api_key_name = models.CharField(max_length=255, blank=True, default="")
     api_key_hint = models.CharField(max_length=32, blank=True, default="")
     model_name = models.CharField(max_length=255, blank=True, default="")

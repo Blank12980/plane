@@ -42,7 +42,8 @@ from plane.notifications.telegram_client import (
     TelegramBotClient,
     is_valid_bot_token_format,
     mask_bot_token,
-    redact_bot_token,
+    mask_proxy_url,
+    redact_telegram_secrets,
 )
 from plane.settings.redis import redis_instance
 
@@ -94,11 +95,15 @@ def get_telegram_policy() -> dict:
 
     row = TelegramSettings.load()
     token = decrypt_data(row.bot_token_encrypted) if row.bot_token_encrypted else ""
+    proxy_url = decrypt_data(row.proxy_url_encrypted) if row.proxy_url_encrypted else ""
     has_token = bool(token)
+    has_proxy = bool(proxy_url)
     policy = {
         "enabled": bool(row.enabled),
         "has_bot_token": has_token,
         "bot_token_masked": mask_bot_token(token) if has_token else "",
+        "has_proxy": has_proxy,
+        "proxy_url_masked": mask_proxy_url(proxy_url) if has_proxy else "",
         "bot_username": row.bot_username or "",
         "bot_display_name": row.bot_display_name or "",
         "delivery_mode": row.delivery_mode,
@@ -126,19 +131,33 @@ def invalidate_telegram_policy():
         pass
 
 
-def get_decrypted_bot_token() -> str:
+def get_decrypted_bot_token(row: TelegramSettings | None = None) -> str:
     """Read and decrypt bot token directly from DB (never stored in Redis cache)."""
-    row = TelegramSettings.load()
-    if not row.bot_token_encrypted:
+    target = row or TelegramSettings.load()
+    if not target.bot_token_encrypted:
         return ""
-    return decrypt_data(row.bot_token_encrypted) or ""
+    return decrypt_data(target.bot_token_encrypted) or ""
+
+
+def get_decrypted_proxy_url(row: TelegramSettings | None = None) -> str:
+    """Read and decrypt Telegram Bot API proxy URL directly from DB (never stored in Redis cache)."""
+    target = row or TelegramSettings.load()
+    if not target.proxy_url_encrypted:
+        return ""
+    return decrypt_data(target.proxy_url_encrypted) or ""
 
 
 def get_bot_client() -> TelegramBotClient | None:
-    token = get_decrypted_bot_token()
+    row = TelegramSettings.load()
+    token = get_decrypted_bot_token(row)
     if not token or not is_valid_bot_token_format(token):
         return None
-    return TelegramBotClient(token)
+    proxy_url = get_decrypted_proxy_url(row)
+    try:
+        return TelegramBotClient(token, proxy_url=proxy_url or None)
+    except TelegramAPIError as exc:
+        logger.warning("Failed to initialize TelegramBotClient: %s", redact_telegram_secrets(exc))
+        return None
 
 
 def ensure_webhook_secret(row: TelegramSettings) -> str:
@@ -567,7 +586,7 @@ def handle_telegram_update(update: dict) -> None:
         try:
             client.send_message(chat_id=chat_id, text=reply)
         except TelegramAPIError as exc:
-            logger.warning("Failed to reply to Telegram command: %s", redact_bot_token(exc))
+            logger.warning("Failed to reply to Telegram command: %s", redact_telegram_secrets(exc))
 
 
 def _strip_html_for_telegram(raw_html: str | None, max_len: int = 350, *, workspace_id=None) -> str:

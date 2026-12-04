@@ -6,6 +6,7 @@
 
 # Python imports
 from datetime import timedelta
+from typing import Any
 
 # Django imports
 from django.shortcuts import get_object_or_404
@@ -40,11 +41,14 @@ from plane.notifications.telegram_client import (
     TelegramAPIError,
     TelegramBotClient,
     is_valid_bot_token_format,
+    validate_proxy_url,
 )
 from plane.notifications.telegram_service import (
     compute_default_webhook_url,
     ensure_webhook_secret,
     get_bot_client,
+    get_decrypted_bot_token,
+    get_decrypted_proxy_url,
     get_telegram_policy,
     invalidate_telegram_policy,
     unlink_user_telegram,
@@ -66,6 +70,8 @@ class TelegramSettingsUpdateSerializer(serializers.Serializer):
     enabled = serializers.BooleanField(required=False)
     bot_token = serializers.CharField(required=False, allow_blank=True, max_length=256, write_only=True)
     clear_bot_token = serializers.BooleanField(required=False, default=False)
+    proxy_url = serializers.CharField(required=False, allow_blank=True, max_length=512, write_only=True)
+    clear_proxy_url = serializers.BooleanField(required=False, default=False)
     delivery_mode = serializers.ChoiceField(
         choices=[TELEGRAM_DELIVERY_MODE_WEBHOOK, TELEGRAM_DELIVERY_MODE_POLLING],
         required=False,
@@ -120,6 +126,8 @@ def telegram_admin_payload() -> dict:
             "enabled": policy["enabled"],
             "has_bot_token": policy["has_bot_token"],
             "bot_token_masked": policy["bot_token_masked"],
+            "has_proxy": policy["has_proxy"],
+            "proxy_url_masked": policy["proxy_url_masked"],
             "bot_username": policy["bot_username"],
             "bot_display_name": policy["bot_display_name"],
             "delivery_mode": policy["delivery_mode"],
@@ -158,6 +166,18 @@ def apply_telegram_settings_update(user, data: dict) -> tuple[dict, str | None]:
 
     row = TelegramSettings.load()
 
+    clear_proxy = bool(validated.get("clear_proxy_url"))
+    raw_proxy = validated["proxy_url"].strip() if "proxy_url" in validated else ""
+    if clear_proxy:
+        effective_proxy_url = ""
+    elif raw_proxy:
+        try:
+            effective_proxy_url = validate_proxy_url(raw_proxy)
+        except ValueError as exc:
+            return {}, f"Некорректный URL прокси Telegram: {exc}"
+    else:
+        effective_proxy_url = get_decrypted_proxy_url(row)
+
     if validated.get("clear_bot_token"):
         old_client = get_bot_client()
         if old_client is not None:
@@ -177,9 +197,9 @@ def apply_telegram_settings_update(user, data: dict) -> tuple[dict, str | None]:
         raw_token = validated["bot_token"].strip()
         if not is_valid_bot_token_format(raw_token):
             return {}, "Неверный формат токена Telegram-бота. Получите токен у @BotFather."
-        # Verify token with Telegram getMe before saving
+        # Verify token with Telegram getMe before saving (using new or existing Bot API proxy)
         try:
-            me = TelegramBotClient(raw_token).get_me()
+            me = TelegramBotClient(raw_token, proxy_url=effective_proxy_url or None).get_me()
         except TelegramAPIError as exc:
             return {}, f"Не удалось проверить токен бота в Telegram: {exc.description}"
         # Clean up previous webhook / polling offset when rotating to a new bot token
@@ -196,6 +216,11 @@ def apply_telegram_settings_update(user, data: dict) -> tuple[dict, str | None]:
         row.webhook_registered_at = None
         row.last_polling_offset = 0
         ensure_webhook_secret(row)
+
+    if clear_proxy:
+        row.proxy_url_encrypted = ""
+    elif raw_proxy:
+        row.proxy_url_encrypted = encrypt_data(effective_proxy_url)
 
     for field in (
         "enabled",
@@ -263,60 +288,78 @@ class TelegramSettingsEndpoint(BaseAPIView):
         return response
 
 
+def verify_telegram_bot_connection(data: Any, *, include_can_join_groups: bool = True) -> tuple[dict, str | None]:
+    """Verify saved or candidate Telegram bot token and optional proxy via getMe + getWebhookInfo."""
+    payload = data if isinstance(data, dict) else {}
+    candidate_token = str(payload.get("bot_token") or "").strip()
+    candidate_proxy = str(payload.get("proxy_url") or "").strip()
+    clear_proxy = bool(payload.get("clear_proxy_url"))
+
+    row = TelegramSettings.load()
+    if clear_proxy:
+        effective_proxy = ""
+    elif candidate_proxy:
+        try:
+            effective_proxy = validate_proxy_url(candidate_proxy)
+        except ValueError as exc:
+            return {}, f"Некорректный URL прокси Telegram: {exc}"
+    else:
+        effective_proxy = get_decrypted_proxy_url(row)
+
+    using_saved_token = not bool(candidate_token)
+    if candidate_token:
+        if not is_valid_bot_token_format(candidate_token):
+            return {}, "Неверный формат токена Telegram-бота."
+        effective_token = candidate_token
+    else:
+        effective_token = get_decrypted_bot_token(row)
+        if not effective_token:
+            return {}, "Токен бота Telegram не задан."
+
+    try:
+        client = TelegramBotClient(effective_token, proxy_url=effective_proxy or None)
+        me = client.get_me()
+        wh = client.get_webhook_info()
+    except TelegramAPIError as exc:
+        return {}, exc.description
+
+    if using_saved_token:
+        row.bot_username = (me.get("username") or "").lstrip("@")[:128]
+        row.bot_display_name = (me.get("first_name") or "")[:255]
+        row.save(update_fields=["bot_username", "bot_display_name", "updated_at"])
+        invalidate_telegram_policy()
+
+    bot_info: dict = {
+        "id": me.get("id"),
+        "username": me.get("username", ""),
+        "first_name": me.get("first_name", ""),
+    }
+    if include_can_join_groups:
+        bot_info["can_join_groups"] = bool(me.get("can_join_groups"))
+
+    return {
+        "ok": True,
+        "proxy_used": bool(effective_proxy),
+        "bot": bot_info,
+        "webhook": {
+            "url": wh.get("url", ""),
+            "pending_update_count": wh.get("pending_update_count", 0),
+            "last_error_message": wh.get("last_error_message", ""),
+        },
+    }, None
+
+
 class TelegramVerifyEndpoint(BaseAPIView):
-    """Verify saved (or candidate) Telegram bot token via getMe + getWebhookInfo."""
+    """Verify saved (or candidate) Telegram bot token and optional proxy via getMe + getWebhookInfo."""
 
     permission_classes = [InstanceSuperAdminPermission]
 
     @invalidate_cache(path="/api/instances/", user=False)
     def post(self, request):
-        candidate = (request.data.get("bot_token") or "").strip() if isinstance(request.data, dict) else ""
-        using_saved = not bool(candidate)
-        if candidate:
-            if not is_valid_bot_token_format(candidate):
-                return Response(
-                    {"error": "Неверный формат токена Telegram-бота."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            client = TelegramBotClient(candidate)
-        else:
-            client = get_bot_client()
-            if client is None:
-                return Response(
-                    {"error": "Токен бота Telegram не задан."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-        try:
-            me = client.get_me()
-            wh = client.get_webhook_info()
-        except TelegramAPIError as exc:
-            return Response({"error": exc.description}, status=status.HTTP_400_BAD_REQUEST)
-
-        if using_saved:
-            row = TelegramSettings.load()
-            row.bot_username = (me.get("username") or "").lstrip("@")[:128]
-            row.bot_display_name = (me.get("first_name") or "")[:255]
-            row.save(update_fields=["bot_username", "bot_display_name", "updated_at"])
-            invalidate_telegram_policy()
-
-        return Response(
-            {
-                "ok": True,
-                "bot": {
-                    "id": me.get("id"),
-                    "username": me.get("username", ""),
-                    "first_name": me.get("first_name", ""),
-                    "can_join_groups": bool(me.get("can_join_groups")),
-                },
-                "webhook": {
-                    "url": wh.get("url", ""),
-                    "pending_update_count": wh.get("pending_update_count", 0),
-                    "last_error_message": wh.get("last_error_message", ""),
-                },
-            },
-            status=status.HTTP_200_OK,
-        )
+        result, error = verify_telegram_bot_connection(request.data, include_can_join_groups=True)
+        if error:
+            return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(result, status=status.HTTP_200_OK)
 
 
 class TelegramWebhookManageEndpoint(BaseAPIView):

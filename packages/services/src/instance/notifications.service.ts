@@ -66,8 +66,18 @@ export class NotificationsService extends APIService {
       });
   }
 
-  async adminVerifyTelegram(botToken?: string): Promise<TTelegramVerifyResult> {
-    return this.post("/api/instances/telegram/verify/", botToken ? { bot_token: botToken } : {})
+  async adminVerifyTelegram(
+    params?: string | { bot_token?: string; proxy_url?: string; clear_proxy_url?: boolean }
+  ): Promise<TTelegramVerifyResult> {
+    const body: Record<string, unknown> = {};
+    if (typeof params === "string") {
+      if (params) body.bot_token = params;
+    } else if (params) {
+      if (params.bot_token) body.bot_token = params.bot_token;
+      if (params.proxy_url) body.proxy_url = params.proxy_url;
+      if (params.clear_proxy_url) body.clear_proxy_url = true;
+    }
+    return this.post("/api/instances/telegram/verify/", body)
       .then((response) => response.data)
       .catch((error) => {
         throw error?.response?.data;

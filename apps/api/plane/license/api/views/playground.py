@@ -317,14 +317,24 @@ def _check_telegram() -> dict:
         return {
             "status": "skipped",
             "summary": "Токен Telegram-бота не задан. Настройте его в разделе «Telegram».",
-            "details": {"enabled": policy["enabled"], "active_links": active_links},
+            "details": {
+                "enabled": policy["enabled"],
+                "has_proxy": policy["has_proxy"],
+                "proxy_url_masked": policy["proxy_url_masked"],
+                "active_links": active_links,
+            },
         }
     client = get_bot_client()
     if client is None:
         return {
             "status": "error",
             "summary": "Сохранённый токен Telegram-бота имеет некорректный формат.",
-            "details": {"enabled": policy["enabled"], "active_links": active_links},
+            "details": {
+                "enabled": policy["enabled"],
+                "has_proxy": policy["has_proxy"],
+                "proxy_url_masked": policy["proxy_url_masked"],
+                "active_links": active_links,
+            },
         }
     try:
         me = client.get_me()
@@ -338,6 +348,8 @@ def _check_telegram() -> dict:
             ),
             "details": {
                 "enabled": policy["enabled"],
+                "has_proxy": policy["has_proxy"],
+                "proxy_url_masked": policy["proxy_url_masked"],
                 "bot_username": me.get("username"),
                 "delivery_mode": policy["delivery_mode"],
                 "webhook_url": wh.get("url") or "",
@@ -350,7 +362,12 @@ def _check_telegram() -> dict:
         return {
             "status": "error",
             "summary": f"Telegram API вернул ошибку: {redact_bot_token(str(exc))[:200]}",
-            "details": {"enabled": policy["enabled"], "active_links": active_links},
+            "details": {
+                "enabled": policy["enabled"],
+                "has_proxy": policy["has_proxy"],
+                "proxy_url_masked": policy["proxy_url_masked"],
+                "active_links": active_links,
+            },
         }
 
 
@@ -789,6 +806,7 @@ class PlaygroundTelegramEndpoint(BaseAPIView):
 
         if action == "verify_bot":
             start = time.monotonic()
+            policy = get_telegram_policy()
             client = get_bot_client()
             if client is None:
                 return _no_store({"ok": False, "error": "Telegram bot token is not configured."}, status.HTTP_400_BAD_REQUEST)
@@ -800,6 +818,8 @@ class PlaygroundTelegramEndpoint(BaseAPIView):
                         "ok": True,
                         "action": "verify_bot",
                         "latency_ms": _ms(start),
+                        "has_proxy": policy["has_proxy"],
+                        "proxy_url_masked": policy["proxy_url_masked"],
                         "bot": {
                             "id": me.get("id"),
                             "username": me.get("username"),
