@@ -15,12 +15,12 @@ import type { TMcpOAuthConnection, TMcpToken, TMcpTokenCreated } from "@plane/ty
 import {
   MCP_SAFETY_RULES,
   MCP_SCOPES,
-  MCP_SCOPE_PRESETS,
   MCP_TOOL_GROUPS,
   buildMcpAgentPrompt,
   buildMcpClientConfigs,
   buildMcpOAuthConfigs,
   cn,
+  resolveMcpScopePresets,
 } from "@plane/utils";
 import type { TMcpClientConfig } from "@plane/utils";
 // components
@@ -132,7 +132,7 @@ function CreateTokenForm(props: {
 }) {
   const { workspaces, allowAllWorkspaces, allowedScopes, maxDays, rateLimit, onCreated } = props;
   // a preset is offered only when the administrator allows every scope it contains
-  const presets = MCP_SCOPE_PRESETS.filter((preset) => preset.scopes.every((scope) => allowedScopes.includes(scope)));
+  const presets = resolveMcpScopePresets(allowedScopes);
   const [label, setLabel] = useState("Мой агент");
   // "all workspaces" is the default when it is allowed and the user has more than one workspace
   const [target, setTarget] = useState(

@@ -40,6 +40,9 @@ VIEW_SCOPE_RESOURCES = {
     "ModuleArchiveUnarchiveAPIEndpoint": "modules",
     "ModuleIssueListCreateAPIEndpoint": "modules",
     "ModuleIssueDetailAPIEndpoint": "modules",
+    "ModuleIssueBulkRemoveAPIEndpoint": "modules",
+    "CycleIssueBulkRemoveAPIEndpoint": "cycles",
+    "IssueBulkUpdateAPIEndpoint": "issues",
     "IntakeIssueListCreateAPIEndpoint": "intake",
     "IntakeIssueDetailAPIEndpoint": "intake",
 }
@@ -152,4 +155,24 @@ class TokenScopePermission(BasePermission):
         ):
             self.message = "This API token is missing the 'tags:write' scope."
             return False
+
+        if type(view).__name__ == "IssueBulkUpdateAPIEndpoint" and request.method not in SAFE_METHODS:
+            updates = request.data.get("updates") if isinstance(request.data, dict) else None
+            if isinstance(updates, dict):
+                extra_scopes = []
+                if any(k in updates for k in ("tag_ids", "add_tag_ids", "remove_tag_ids")):
+                    extra_scopes.append("tags:write")
+                if any(k in updates for k in ("add_module_ids", "remove_module_ids")):
+                    extra_scopes.append("modules:write")
+                if "cycle_id" in updates:
+                    extra_scopes.append("cycles:write")
+                for extra in extra_scopes:
+                    if is_mcp_request(request, api_token) and api_token.source == "oauth":
+                        policy = get_mcp_policy()
+                        if extra not in policy.get("allowed_scopes", []):
+                            self.message = f"The '{extra}' scope is disabled by the instance MCP policy."
+                            return False
+                    if api_token.scopes and not api_token.has_scope(extra):
+                        self.message = f"This API token is missing the '{extra}' scope."
+                        return False
         return True

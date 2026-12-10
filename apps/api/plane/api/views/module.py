@@ -6,8 +6,8 @@
 import json
 
 # Django imports
-from django.core import serializers
-from django.db.models import Count, F, Func, OuterRef, Prefetch, Q
+from django.db import transaction
+from django.db.models import Count, F, Func, OuterRef, Prefetch, Q, Subquery
 from django.utils import timezone
 from django.core.serializers.json import DjangoJSONEncoder
 
@@ -28,7 +28,9 @@ from plane.api.serializers import (
 from plane.app.permissions import ProjectEntityPermission
 from plane.bgtasks.issue_activities_task import issue_activity
 from plane.db.models import (
+    CycleIssue,
     Issue,
+    IssueComment,
     FileAsset,
     IssueLink,
     Module,
@@ -40,7 +42,9 @@ from plane.db.models import (
 )
 
 from .base import BaseAPIView
+from .issue import _apply_issue_filters, _apply_issue_ordering, _parse_uuid_list, _prefetch_active_modules
 from plane.bgtasks.webhook_task import model_activity
+from plane.utils.time_budget import check_linked_module_time_budgets
 from plane.utils.host import base_host
 from plane.utils.openapi import (
     module_docs,
@@ -599,6 +603,9 @@ class ModuleIssueListCreateAPIEndpoint(BaseAPIView):
         Retrieve all work items assigned to a module with detailed information.
         Returns paginated results including assignees, labels, and attachments.
         """
+        if not Module.objects.filter(workspace__slug=slug, project_id=project_id, pk=module_id).exists():
+            return Response({"error": "Module not found"}, status=status.HTTP_404_NOT_FOUND)
+
         order_by = request.GET.get("order_by", "created_at")
         issues = (
             Issue.issue_objects.filter(issue_module__module_id=module_id, issue_module__deleted_at__isnull=True)
@@ -609,6 +616,11 @@ class ModuleIssueListCreateAPIEndpoint(BaseAPIView):
                 .values("count")
             )
             .annotate(bridge_id=F("issue_module__id"))
+            .annotate(
+                cycle_id=Subquery(
+                    CycleIssue.objects.filter(issue=OuterRef("id"), deleted_at__isnull=True).values("cycle_id")[:1]
+                )
+            )
             .filter(project_id=project_id)
             .filter(workspace__slug=slug)
             .select_related("project")
@@ -617,7 +629,7 @@ class ModuleIssueListCreateAPIEndpoint(BaseAPIView):
             .select_related("parent")
             .prefetch_related("assignees")
             .prefetch_related("labels")
-            .order_by(order_by)
+            .prefetch_related(_prefetch_active_modules())
             .annotate(
                 link_count=IssueLink.objects.filter(issue=OuterRef("id"))
                 .order_by()
@@ -633,10 +645,29 @@ class ModuleIssueListCreateAPIEndpoint(BaseAPIView):
                 .annotate(count=Func(F("id"), function="Count"))
                 .values("count")
             )
+            .annotate(
+                comment_count=IssueComment.objects.filter(issue=OuterRef("id"), deleted_at__isnull=True)
+                .order_by()
+                .annotate(count=Func(F("id"), function="Count"))
+                .values("count")
+            )
         )
+        issues, is_filtered = _apply_issue_filters(issues, request)
+        total_queryset = (
+            None
+            if is_filtered
+            else Issue.issue_objects.filter(
+                issue_module__module_id=module_id,
+                issue_module__deleted_at__isnull=True,
+                project_id=project_id,
+                workspace__slug=slug,
+            )
+        )
+        issues = _apply_issue_ordering(issues, order_by)
         return self.paginate(
             request=request,
-            queryset=(issues),
+            queryset=issues,
+            total_count_queryset=total_queryset,
             on_results=lambda issues: IssueSerializer(issues, many=True, fields=self.fields, expand=self.expand).data,
         )
 
@@ -664,77 +695,123 @@ class ModuleIssueListCreateAPIEndpoint(BaseAPIView):
     def post(self, request, slug, project_id, module_id):
         """Add module work items
 
-        Assign multiple work items to a module or move them from another module.
-        Automatically handles bulk creation and updates with activity tracking.
+        Assign multiple work items to a module while preserving any existing membership in other modules.
+        Automatically handles bulk creation with activity tracking.
         """
-        issues = request.data.get("issues", [])
-        if not len(issues):
+        raw_issues = request.data.get("issues", [])
+        if not isinstance(raw_issues, list) or not len(raw_issues):
             return Response({"error": "Issues are required"}, status=status.HTTP_400_BAD_REQUEST)
         module = Module.objects.get(workspace__slug=slug, project_id=project_id, pk=module_id)
 
-        issues = Issue.objects.filter(workspace__slug=slug, project_id=project_id, pk__in=issues).values_list(
-            "id", flat=True
+        valid_issue_ids = list(
+            Issue.issue_objects.filter(workspace__slug=slug, project_id=project_id, pk__in=raw_issues).values_list(
+                "id", flat=True
+            )
         )
+        existing_ids = set(
+            ModuleIssue.objects.filter(
+                module_id=module_id, issue_id__in=valid_issue_ids, deleted_at__isnull=True
+            ).values_list("issue_id", flat=True)
+        )
+        record_to_create = [
+            ModuleIssue(
+                module=module,
+                issue_id=issue_id,
+                project_id=project_id,
+                workspace=module.workspace,
+                created_by=request.user,
+                updated_by=request.user,
+            )
+            for issue_id in valid_issue_ids
+            if issue_id not in existing_ids
+        ]
 
-        module_issues = list(ModuleIssue.objects.filter(issue_id__in=issues))
-
-        update_module_issue_activity = []
-        records_to_update = []
-        record_to_create = []
-
-        for issue in issues:
-            module_issue = [module_issue for module_issue in module_issues if str(module_issue.issue_id) in issues]
-
-            if len(module_issue):
-                if module_issue[0].module_id != module_id:
-                    update_module_issue_activity.append(
-                        {
-                            "old_module_id": str(module_issue[0].module_id),
-                            "new_module_id": str(module_id),
-                            "issue_id": str(module_issue[0].issue_id),
-                        }
-                    )
-                    module_issue[0].module_id = module_id
-                    records_to_update.append(module_issue[0])
-            else:
-                record_to_create.append(
-                    ModuleIssue(
-                        module=module,
-                        issue_id=issue,
-                        project_id=project_id,
-                        workspace=module.workspace,
-                        created_by=request.user,
-                        updated_by=request.user,
-                    )
-                )
-
-        ModuleIssue.objects.bulk_create(record_to_create, batch_size=10, ignore_conflicts=True)
-
-        ModuleIssue.objects.bulk_update(records_to_update, ["module"], batch_size=10)
-
-        from plane.utils.time_budget import check_linked_module_time_budgets
+        if record_to_create:
+            ModuleIssue.objects.bulk_create(record_to_create, batch_size=50, ignore_conflicts=True)
 
         check_linked_module_time_budgets([module.id])
 
         # Capture Issue Activity
-        issue_activity.delay(
-            type="module.activity.created",
-            requested_data=json.dumps({"modules_list": str(issues)}),
-            actor_id=str(self.request.user.id),
-            issue_id=None,
-            project_id=str(self.kwargs.get("project_id", None)),
-            current_instance=json.dumps(
-                {
-                    "updated_module_issues": update_module_issue_activity,
-                    "created_module_issues": serializers.serialize("json", record_to_create),
-                }
-            ),
-            epoch=int(timezone.now().timestamp()),
-            origin=base_host(request=request, is_app=True),
-        )
+        epoch = int(timezone.now().timestamp())
+        origin_url = base_host(request=request, is_app=True)
+        for rec in record_to_create:
+            issue_activity.delay(
+                type="module.activity.created",
+                requested_data=json.dumps({"module_id": str(module.id)}),
+                actor_id=str(self.request.user.id),
+                issue_id=str(rec.issue_id),
+                project_id=str(self.kwargs.get("project_id", None)),
+                current_instance=None,
+                epoch=epoch,
+                origin=origin_url,
+            )
 
         return Response(
             ModuleIssueSerializer(self.get_queryset(), many=True).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class ModuleIssueBulkRemoveAPIEndpoint(BaseAPIView):
+    """Bulk remove work items from a module while keeping the work items in the project."""
+
+    model = ModuleIssue
+    permission_classes = [ProjectEntityPermission]
+    token_scope_resource = "modules"
+
+    def post(self, request, slug, project_id, module_id):
+        if not isinstance(request.data, dict):
+            return Response({"error": "JSON object expected."}, status=status.HTTP_400_BAD_REQUEST)
+        raw_issues = request.data.get("issues")
+        if not isinstance(raw_issues, list) or not raw_issues:
+            return Response({"error": "issues must be a non-empty list."}, status=status.HTTP_400_BAD_REQUEST)
+        issue_ids = _parse_uuid_list(",".join(str(x) for x in raw_issues), "issues", max_items=500)
+
+        module = Module.objects.filter(workspace__slug=slug, project_id=project_id, pk=module_id).first()
+        if module is None:
+            return Response({"error": "Module not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        with transaction.atomic():
+            links = list(
+                ModuleIssue.objects.filter(
+                    workspace__slug=slug,
+                    project_id=project_id,
+                    module_id=module_id,
+                    issue_id__in=issue_ids,
+                    deleted_at__isnull=True,
+                )
+            )
+            removed_ids = [str(link.issue_id) for link in links]
+            if links:
+                ModuleIssue.objects.filter(id__in=[link.id for link in links]).delete()
+                check_linked_module_time_budgets([module.id])
+
+                epoch = int(timezone.now().timestamp())
+                actor_id_str = str(request.user.id)
+                project_id_str = str(project_id)
+                module_id_str = str(module.id)
+                module_name = module.name
+
+                def _dispatch():
+                    for iid in removed_ids:
+                        issue_activity.delay(
+                            type="module.activity.deleted",
+                            requested_data=json.dumps({"module_id": module_id_str}),
+                            actor_id=actor_id_str,
+                            issue_id=iid,
+                            project_id=project_id_str,
+                            current_instance=json.dumps({"module_name": module_name}),
+                            epoch=epoch,
+                        )
+
+                transaction.on_commit(_dispatch)
+
+        return Response(
+            {
+                "module_id": str(module.id),
+                "removed_ids": removed_ids,
+                "removed_count": len(removed_ids),
+            },
             status=status.HTTP_200_OK,
         )
 

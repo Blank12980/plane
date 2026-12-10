@@ -7,6 +7,7 @@ import json
 
 # Django imports
 from django.core import serializers
+from django.db import transaction
 from django.utils import timezone
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import (
@@ -15,6 +16,7 @@ from django.db.models import (
     Func,
     OuterRef,
     Q,
+    Subquery,
     Sum,
 )
 
@@ -39,6 +41,7 @@ from plane.db.models import (
     Cycle,
     CycleIssue,
     Issue,
+    IssueComment,
     Project,
     FileAsset,
     IssueLink,
@@ -48,6 +51,7 @@ from plane.db.models import (
 from plane.utils.cycle_transfer_issues import transfer_cycle_issues
 from plane.utils.host import base_host
 from .base import BaseAPIView
+from .issue import _apply_issue_filters, _apply_issue_ordering, _parse_uuid_list, _prefetch_active_modules
 from plane.bgtasks.webhook_task import model_activity
 from plane.utils.openapi.decorators import cycle_docs
 from plane.utils.openapi import (
@@ -860,7 +864,9 @@ class CycleIssueListCreateAPIEndpoint(BaseAPIView):
         Retrieve all work items assigned to a cycle or get details of a specific cycle work item.
         Returns paginated results with work item details, assignees, and labels.
         """
-        # List
+        if not Cycle.objects.filter(workspace__slug=slug, project_id=project_id, pk=cycle_id).exists():
+            return Response({"error": "Cycle not found"}, status=status.HTTP_404_NOT_FOUND)
+
         order_by = request.GET.get("order_by", "created_at")
         issues = (
             Issue.issue_objects.filter(issue_cycle__cycle_id=cycle_id, issue_cycle__deleted_at__isnull=True)
@@ -871,6 +877,11 @@ class CycleIssueListCreateAPIEndpoint(BaseAPIView):
                 .values("count")
             )
             .annotate(bridge_id=F("issue_cycle__id"))
+            .annotate(
+                cycle_id=Subquery(
+                    CycleIssue.objects.filter(issue=OuterRef("id"), deleted_at__isnull=True).values("cycle_id")[:1]
+                )
+            )
             .filter(project_id=project_id)
             .filter(workspace__slug=slug)
             .select_related("project")
@@ -879,7 +890,7 @@ class CycleIssueListCreateAPIEndpoint(BaseAPIView):
             .select_related("parent")
             .prefetch_related("assignees")
             .prefetch_related("labels")
-            .order_by(order_by)
+            .prefetch_related(_prefetch_active_modules())
             .annotate(
                 link_count=IssueLink.objects.filter(issue=OuterRef("id"))
                 .order_by()
@@ -895,11 +906,30 @@ class CycleIssueListCreateAPIEndpoint(BaseAPIView):
                 .annotate(count=Func(F("id"), function="Count"))
                 .values("count")
             )
+            .annotate(
+                comment_count=IssueComment.objects.filter(issue=OuterRef("id"), deleted_at__isnull=True)
+                .order_by()
+                .annotate(count=Func(F("id"), function="Count"))
+                .values("count")
+            )
         )
+        issues, is_filtered = _apply_issue_filters(issues, request)
+        total_queryset = (
+            None
+            if is_filtered
+            else Issue.issue_objects.filter(
+                issue_cycle__cycle_id=cycle_id,
+                issue_cycle__deleted_at__isnull=True,
+                project_id=project_id,
+                workspace__slug=slug,
+            )
+        )
+        issues = _apply_issue_ordering(issues, order_by)
 
         return self.paginate(
             request=request,
-            queryset=(issues),
+            queryset=issues,
+            total_count_queryset=total_queryset,
             on_results=lambda issues: IssueSerializer(issues, many=True, fields=self.fields, expand=self.expand).data,
         )
 
@@ -926,9 +956,9 @@ class CycleIssueListCreateAPIEndpoint(BaseAPIView):
         Assign multiple work items to a cycle or move them from another cycle.
         Automatically handles bulk creation and updates with activity tracking.
         """
-        issues = request.data.get("issues", [])
+        raw_issues = request.data.get("issues", [])
 
-        if not issues:
+        if not isinstance(raw_issues, list) or not raw_issues:
             return Response(
                 {"error": "Work items are required", "code": "MISSING_WORK_ITEMS"},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -945,12 +975,25 @@ class CycleIssueListCreateAPIEndpoint(BaseAPIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        issues = [
+            str(iid)
+            for iid in Issue.issue_objects.filter(
+                workspace__slug=slug, project_id=project_id, pk__in=raw_issues
+            ).values_list("id", flat=True)
+        ]
+
         # Get all CycleWorkItems already created
         cycle_issues = list(CycleIssue.objects.filter(~Q(cycle_id=cycle_id), issue_id__in=issues))
+        already_in_cycle = {
+            str(iid)
+            for iid in CycleIssue.objects.filter(
+                cycle_id=cycle_id, issue_id__in=issues, deleted_at__isnull=True
+            ).values_list("issue_id", flat=True)
+        }
         existing_issues = [
             str(cycle_issue.issue_id) for cycle_issue in cycle_issues if str(cycle_issue.issue_id) in issues
         ]
-        new_issues = list(set(issues) - set(existing_issues))
+        new_issues = [iid for iid in issues if iid not in set(existing_issues) and iid not in already_in_cycle]
 
         # New issues to create
         created_records = CycleIssue.objects.bulk_create(
@@ -1009,6 +1052,74 @@ class CycleIssueListCreateAPIEndpoint(BaseAPIView):
         # Return all Cycle Issues
         return Response(
             CycleIssueSerializer(self.get_queryset(), many=True).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class CycleIssueBulkRemoveAPIEndpoint(BaseAPIView):
+    """Bulk remove work items from a cycle while keeping the work items in the project."""
+
+    model = CycleIssue
+    permission_classes = [ProjectEntityPermission]
+    token_scope_resource = "cycles"
+
+    def post(self, request, slug, project_id, cycle_id):
+        if not isinstance(request.data, dict):
+            return Response({"error": "JSON object expected."}, status=status.HTTP_400_BAD_REQUEST)
+        raw_issues = request.data.get("issues")
+        if not isinstance(raw_issues, list) or not raw_issues:
+            return Response({"error": "issues must be a non-empty list."}, status=status.HTTP_400_BAD_REQUEST)
+        issue_ids = _parse_uuid_list(",".join(str(x) for x in raw_issues), "issues", max_items=500)
+
+        cycle = Cycle.objects.filter(workspace__slug=slug, project_id=project_id, pk=cycle_id).first()
+        if cycle is None:
+            return Response({"error": "Cycle not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        with transaction.atomic():
+            links = list(
+                CycleIssue.objects.filter(
+                    workspace__slug=slug,
+                    project_id=project_id,
+                    cycle_id=cycle_id,
+                    issue_id__in=issue_ids,
+                    deleted_at__isnull=True,
+                )
+            )
+            removed_ids = [str(link.issue_id) for link in links]
+            if links:
+                CycleIssue.objects.filter(id__in=[link.id for link in links]).delete()
+
+                epoch = int(timezone.now().timestamp())
+                actor_id_str = str(request.user.id)
+                project_id_str = str(project_id)
+                cycle_id_str = str(cycle.id)
+                cycle_name = cycle.name
+
+                def _dispatch():
+                    issue_activity.delay(
+                        type="cycle.activity.deleted",
+                        requested_data=json.dumps(
+                            {
+                                "cycle_id": cycle_id_str,
+                                "cycle_name": cycle_name,
+                                "issues": removed_ids,
+                            }
+                        ),
+                        actor_id=actor_id_str,
+                        issue_id=None,
+                        project_id=project_id_str,
+                        current_instance=None,
+                        epoch=epoch,
+                    )
+
+                transaction.on_commit(_dispatch)
+
+        return Response(
+            {
+                "cycle_id": str(cycle.id),
+                "removed_ids": removed_ids,
+                "removed_count": len(removed_ids),
+            },
             status=status.HTTP_200_OK,
         )
 

@@ -4,7 +4,7 @@ import { LookupCache, ToolInputError, type ToolContext } from "./context";
 export const MAX_PER_PAGE = 100;
 export const DEFAULT_PER_PAGE = 25;
 export const MAX_SEARCH_RESULTS = 50;
-export const MAX_AUTO_PAGES = 5;
+export const MAX_AUTO_PAGES = 10;
 const MAX_LOOKUP_PAGES = 20;
 const MAX_DESCRIPTION_CHARS = 4000;
 const RESOLVE_CONCURRENCY = 5;
@@ -276,6 +276,8 @@ export function summarizeWorkItem(item: Json, opts: { identifier?: string; withD
     "completed_at",
     "estimate_point",
     "project",
+    "module_ids",
+    "cycle_id",
     "comment_count",
     "created_at",
     "updated_at",
@@ -542,18 +544,58 @@ export async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (i
   return results;
 }
 
+export function invalidateLookup(ctx: ToolContext, path: string): void {
+  getCache(ctx).delete(cacheKey(ctx, "lookup", path));
+}
+
+export async function resolveCurrentUserId(ctx: ToolContext): Promise<string> {
+  const cache = getCache(ctx);
+  const k = cacheKey(ctx, "me");
+  const cached = cache.get<string>(k);
+  if (cached) return cached;
+  const me = await ctx.api.get<{ id?: string }>("/users/me/");
+  if (!me?.id) throw new ToolInputError("Could not determine the authenticated user's id.");
+  return cache.set(k, String(me.id));
+}
+
 export async function resolveWorkItemIds(
   ctx: ToolContext,
   slug: string,
   refs: string[],
   projectId?: string
 ): Promise<string[]> {
-  return mapWithConcurrency(refs, RESOLVE_CONCURRENCY, async (ref) => {
-    if (isUuid(ref)) return ref.trim();
+  const uniqueRefs = [...new Set(refs.map((ref) => ref.trim()).filter(Boolean))];
+  return mapWithConcurrency(uniqueRefs, RESOLVE_CONCURRENCY, async (ref) => {
+    if (isUuid(ref)) return ref;
     const resolved = await resolveWorkItemRef(ctx, slug, ref);
     if (projectId && resolved.projectId !== projectId) throw new ToolInputError(`${ref} belongs to another project.`);
     return resolved.id;
   });
+}
+
+async function loadAllLookupItems(ctx: ToolContext, path: string): Promise<Json[]> {
+  const cache = getCache(ctx);
+  const key = cacheKey(ctx, "lookup", path);
+  const cached = cache.get<Json[]>(key);
+  if (cached) return cached;
+
+  const collected: Json[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_LOOKUP_PAGES; page++) {
+    // eslint-disable-next-line no-await-in-loop
+    const data = paginated<Json>(await ctx.api.get(path, pageQuery(MAX_PER_PAGE, cursor)));
+    collected.push(...data.results);
+    if (!data.next_cursor) {
+      cache.set(key, collected);
+      return collected;
+    }
+    const nextCursor = String(data.next_cursor);
+    if (seen.has(nextCursor)) break;
+    seen.add(nextCursor);
+    cursor = nextCursor;
+  }
+  throw new ToolInputError("Name lookup exceeded its pagination limit. Pass the resource UUID instead.");
 }
 
 async function resolveByName(
@@ -564,19 +606,130 @@ async function resolveByName(
   listTool: string
 ): Promise<string[]> {
   if (refs.every(isUuid)) return refs.map((ref) => ref.trim());
-  const resolved = new Map<string, string>();
-  const names = new Set(refs.filter((value) => !isUuid(value)).map((ref) => ref.trim().toLowerCase()));
-  await findOnPages(ctx, path, (item) => {
-    const name = String(item.name).toLowerCase();
-    if (names.has(name)) resolved.set(name, String(item.id));
-    return resolved.size === names.size;
-  });
+  const cache = getCache(ctx);
+  const key = cacheKey(ctx, "lookup", path);
+  const cachedItems = cache.get<Json[]>(key);
+
+  let items: Json[];
+  if (cachedItems) {
+    items = cachedItems;
+  } else {
+    const names = new Set(refs.filter((value) => !isUuid(value)).map((ref) => ref.trim().toLowerCase()));
+    const matchedCounts = new Map<string, number>();
+    const collected: Json[] = [];
+    let foundAll = false;
+
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    let completedAllPages = false;
+    for (let page = 0; page < MAX_LOOKUP_PAGES; page++) {
+      // eslint-disable-next-line no-await-in-loop
+      const data = paginated<Json>(await ctx.api.get(path, pageQuery(MAX_PER_PAGE, cursor)));
+      collected.push(...data.results);
+      for (const item of data.results) {
+        const name = String(item.name).toLowerCase();
+        if (names.has(name)) matchedCounts.set(name, (matchedCounts.get(name) ?? 0) + 1);
+      }
+      if (!data.next_cursor) {
+        completedAllPages = true;
+        break;
+      }
+      if (names.size > 0 && [...names].every((n) => matchedCounts.has(n))) {
+        // Still check if there is ambiguity only when all pages are read; for single-page results completedAllPages is true.
+        // Keep scanning only if we haven't checked later pages? If we stop early on first match, preserve fast lookup unless cache already complete.
+        foundAll = true;
+        break;
+      }
+      const nextCursor = String(data.next_cursor);
+      if (seen.has(nextCursor)) break;
+      seen.add(nextCursor);
+      cursor = nextCursor;
+    }
+    if (completedAllPages) {
+      cache.set(key, collected);
+    } else if (!foundAll) {
+      throw new ToolInputError("Name lookup exceeded its pagination limit. Pass the resource UUID instead.");
+    }
+    items = collected;
+  }
+
   return refs.map((ref) => {
     if (isUuid(ref)) return ref.trim();
-    const id = resolved.get(ref.trim().toLowerCase());
-    if (!id) throw new ToolInputError(`${kind} "${ref}" not found. Use ${listTool} to see available values.`);
-    return id;
+    const target = ref.trim().toLowerCase();
+    const matches = items.filter((item) => String(item.name).toLowerCase() === target);
+    if (matches.length === 0) {
+      throw new ToolInputError(`${kind} "${ref}" not found. Use ${listTool} to see available values.`);
+    }
+    if (matches.length > 1) {
+      const candidates = matches
+        .slice(0, 5)
+        .map((m) => `${String(m.name)} (${String(m.id)})`)
+        .join(", ");
+      throw new ToolInputError(`Multiple ${kind.toLowerCase()}s match "${ref}": ${candidates}. Pass the UUID instead.`);
+    }
+    return String(matches[0].id);
   });
+}
+
+function memberDisplayFields(member: Json): string[] {
+  const fullName = [member.first_name, member.last_name]
+    .filter((v) => typeof v === "string" && v.trim())
+    .join(" ")
+    .trim();
+  const candidates = [member.display_name, fullName, member.username, member.email];
+  return candidates
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.trim().toLowerCase());
+}
+
+export async function resolveMembers(
+  ctx: ToolContext,
+  slug: string,
+  projectId: string,
+  refs: string[]
+): Promise<string[]> {
+  if (refs.every(isUuid)) return refs.map((ref) => ref.trim());
+  const needsDirectory = refs.some((ref) => !isUuid(ref) && ref.trim().toLowerCase() !== "me");
+  const members = needsDirectory
+    ? await loadAllLookupItems(ctx, `/workspaces/${slug}/projects/${projectId}/members/`)
+    : [];
+
+  const resolved: string[] = [];
+  for (const ref of refs) {
+    const trimmed = ref.trim();
+    if (isUuid(trimmed)) {
+      resolved.push(trimmed);
+      continue;
+    }
+    if (trimmed.toLowerCase() === "me") {
+      // eslint-disable-next-line no-await-in-loop
+      resolved.push(await resolveCurrentUserId(ctx));
+      continue;
+    }
+    const needle = trimmed.toLowerCase();
+    const exactMatches = members.filter((m) => memberDisplayFields(m).includes(needle));
+    const matches =
+      exactMatches.length > 0
+        ? exactMatches
+        : members.filter((m) => memberDisplayFields(m).some((field) => field.includes(needle)));
+    if (matches.length === 0) {
+      throw new ToolInputError(`Member "${ref}" not found in project. Use list_members to see available members.`);
+    }
+    if (matches.length > 1) {
+      const candidates = matches
+        .slice(0, 5)
+        .map((m) => `${String(m.display_name || m.email || m.username)} (${String(m.id ?? m.member)})`)
+        .join(", ");
+      throw new ToolInputError(`Multiple members match "${ref}": ${candidates}. Pass the user UUID instead.`);
+    }
+    resolved.push(String(matches[0].id ?? matches[0].member));
+  }
+  return resolved;
+}
+
+export async function resolveMember(ctx: ToolContext, slug: string, projectId: string, ref: string): Promise<string> {
+  const [id] = await resolveMembers(ctx, slug, projectId, [ref]);
+  return id;
 }
 
 export async function resolveState(ctx: ToolContext, slug: string, projectId: string, ref: string) {

@@ -10,7 +10,7 @@ import useSWR from "swr";
 import { Button } from "@plane/propel/button";
 import { McpService } from "@plane/services";
 import type { TOAuthConsent } from "@plane/types";
-import { MCP_SCOPES, MCP_SCOPE_PRESETS, cn } from "@plane/utils";
+import { MCP_SCOPES, cn, resolveMcpScopePresets } from "@plane/utils";
 
 const mcpService = new McpService();
 
@@ -59,7 +59,7 @@ function ConsentForm({
 }) {
   // a scope preset the instance allows is the fastest way to a sensible choice
   const allowed = consent.scopes.allowed;
-  const presets = MCP_SCOPE_PRESETS.filter((preset) => preset.scopes.every((scope) => allowed.includes(scope)));
+  const presets = resolveMcpScopePresets(allowed);
   const [scopes, setScopes] = useState<string[]>(consent.scopes.default);
   const [target, setTarget] = useState(
     consent.allow_all_workspaces && consent.workspaces.length > 1

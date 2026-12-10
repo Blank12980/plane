@@ -17,6 +17,12 @@ export interface TokenInfo {
   workspace: string | null;
   /** Workspaces the token can work in */
   workspaces: string[];
+  /** Whether the token owner is an instance super administrator (role >= 20) */
+  is_instance_super_admin?: boolean;
+  /** Workspace slugs where the user has workspace admin (role 20) or instance admin access */
+  admin_workspaces?: string[];
+  /** Instance-wide MCP allowed scopes (returned for MCP/OAuth callers) */
+  policy_allowed_scopes?: string[];
 }
 
 export function isOAuthToken(token: string): boolean {
@@ -59,11 +65,50 @@ export class TokenVerifier {
     private readonly fetch?: FetchLike
   ) {}
 
-  async verify(token: string): Promise<Verification> {
+  getCached(token: string): TokenInfo | undefined {
     const key = createHash("sha256").update(token).digest("hex");
     const cached = this.cache.get(key);
-    if (cached && cached.until > Date.now()) return { ok: true, info: cached.info };
+    if (cached && cached.until > Date.now()) return cached.info;
     this.cache.delete(key);
+    return undefined;
+  }
+
+  async inspect(token: string): Promise<TokenInfo | undefined> {
+    const cached = this.getCached(token);
+    if (cached) return cached;
+    const key = createHash("sha256").update(token).digest("hex");
+    const api = new GizmoApiClient({
+      baseUrl: this.config.apiBaseUrl,
+      apiKey: token,
+      fetch: this.fetch,
+      timeoutMs: this.config.apiTimeoutMs,
+    }).withTool("token_inspect");
+    try {
+      const data = await api.get<Partial<TokenInfo> & { active?: boolean }>("/users/me/token/");
+      if (!data || data.active === false) return undefined;
+      const info: TokenInfo = {
+        source: data.source ?? null,
+        scopes: Array.isArray(data.scopes) ? data.scopes : [],
+        workspace: data.workspace ?? null,
+        workspaces: Array.isArray(data.workspaces) ? data.workspaces : [],
+        ...(data.is_instance_super_admin !== undefined
+          ? { is_instance_super_admin: Boolean(data.is_instance_super_admin) }
+          : {}),
+        ...(Array.isArray(data.admin_workspaces) ? { admin_workspaces: data.admin_workspaces } : {}),
+        ...(Array.isArray(data.policy_allowed_scopes) ? { policy_allowed_scopes: data.policy_allowed_scopes } : {}),
+      };
+      if (this.cache.size >= MAX_CACHE_ENTRIES) this.cache.clear();
+      this.cache.set(key, { until: Date.now() + CACHE_SECONDS * 1000, info });
+      return info;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async verify(token: string): Promise<Verification> {
+    const key = createHash("sha256").update(token).digest("hex");
+    const cached = this.getCached(token);
+    if (cached) return { ok: true, info: cached };
 
     const api = new GizmoApiClient({
       baseUrl: this.config.apiBaseUrl,
@@ -79,6 +124,11 @@ export class TokenVerifier {
         scopes: Array.isArray(data.scopes) ? data.scopes : [],
         workspace: data.workspace ?? null,
         workspaces: Array.isArray(data.workspaces) ? data.workspaces : [],
+        ...(data.is_instance_super_admin !== undefined
+          ? { is_instance_super_admin: Boolean(data.is_instance_super_admin) }
+          : {}),
+        ...(Array.isArray(data.admin_workspaces) ? { admin_workspaces: data.admin_workspaces } : {}),
+        ...(Array.isArray(data.policy_allowed_scopes) ? { policy_allowed_scopes: data.policy_allowed_scopes } : {}),
       };
       if (this.cache.size >= MAX_CACHE_ENTRIES) this.cache.clear();
       this.cache.set(key, { until: Date.now() + CACHE_SECONDS * 1000, info });

@@ -136,4 +136,26 @@ describe("OAuth access tokens", () => {
     expect(response.status).toBe(200);
     expect(api.calls.some((item) => item.path === "/users/me/token/")).toBe(false);
   });
+
+  it("filters tools/list by OAuth token scopes and policy", async () => {
+    const { url } = await start({
+      "GET /users/me/token/": tokenInfo({
+        scopes: ["read", "user:settings"],
+        admin_workspaces: [],
+        is_instance_super_admin: false,
+        policy_allowed_scopes: ["read", "user:settings"],
+      }),
+    });
+    const response = await fetch(`${url}/mcp`, {
+      method: "POST",
+      headers: { ...headers, Authorization: `Bearer ${OAUTH}` },
+      body: rpc(1, "tools/list"),
+    });
+    expect(response.status).toBe(200);
+    const payload = (await response.json()) as { result: { tools: { name: string }[] } };
+    const names = payload.result.tools.map((t) => t.name);
+    expect(names).toContain("update_my_settings");
+    expect(names).not.toContain("create_work_item");
+    expect(names).not.toContain("get_instance_settings");
+  });
 });

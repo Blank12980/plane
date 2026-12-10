@@ -1,7 +1,14 @@
 import { z } from "zod";
 
 import { ToolInputError } from "../context";
-import { parseDuration, resolveProject, resolveTags, resolveWorkItemRef, resolveWorkspace } from "../helpers";
+import {
+  invalidateLookup,
+  parseDuration,
+  resolveProject,
+  resolveTags,
+  resolveWorkItemRef,
+  resolveWorkspace,
+} from "../helpers";
 import { DESTRUCTIVE, IDEMPOTENT_WRITE, READ_ONLY, WRITE, defineTool } from "./define";
 import { workItemRef } from "./work-items";
 
@@ -63,6 +70,7 @@ export const timeAndTagTools = [
         name: args.name,
         color: args.color ?? "",
       });
+      invalidateLookup(ctx, `/workspaces/${slug}/tags/`);
       return summarizeTag(created ?? {});
     },
   }),

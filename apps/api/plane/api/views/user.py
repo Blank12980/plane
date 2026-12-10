@@ -4,6 +4,7 @@
 
 # Python imports
 import re
+import zoneinfo
 
 # Third party imports
 import pytz
@@ -33,11 +34,21 @@ from plane.notifications.telegram_service import (
     serialize_user_telegram_link,
     unlink_user_telegram,
 )
+from plane.utils.mcp import get_mcp_policy, is_mcp_request
 from plane.utils.openapi import USER_EXAMPLE
 from plane.utils.openapi.decorators import user_docs
 
 ALLOWED_NOTIFICATION_VIEW_MODES = ("full", "compact")
-ALLOWED_THEME_KEYS = {"theme", "primary", "background", "darkPalette", "text", "sidebarBackground", "sidebarText", "palette"}
+ALLOWED_THEME_KEYS = {
+    "theme",
+    "primary",
+    "background",
+    "darkPalette",
+    "text",
+    "sidebarBackground",
+    "sidebarText",
+    "palette",
+}
 ALLOWED_THEME_MODES = {"light", "dark", "system", "custom", "light-contrast", "dark-contrast"}
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3,8}$")
 
@@ -74,11 +85,16 @@ class UserEndpoint(BaseAPIView):
         serializer = UserLiteSerializer(request.user)
         data = dict(serializer.data)
         admin_role = _instance_admin_role(request.user)
+        data["username"] = request.user.username
         data["is_bot"] = bool(request.user.is_bot)
         data["user_timezone"] = request.user.user_timezone
         data["is_instance_admin"] = bool(admin_role is not None and admin_role >= INSTANCE_ADMIN_ROLE)
         data["is_instance_super_admin"] = bool(admin_role is not None and admin_role >= INSTANCE_SUPER_ADMIN_ROLE)
         data["instance_admin_role"] = admin_role
+        api_token = getattr(request, "api_token", None)
+        if api_token is not None:
+            data["token_scopes"] = list(api_token.scopes or [])
+            data["token_workspace"] = api_token.workspace.slug if api_token.workspace_id else None
         return Response(data, status=status.HTTP_200_OK)
 
 
@@ -127,17 +143,34 @@ class UserTokenEndpoint(BaseAPIView):
     def get(self, request):
         api_token = getattr(request, "api_token", None)
         workspaces = list(token_workspaces(request))
-        return Response(
-            {
-                "active": True,
-                "source": getattr(api_token, "source", None),
-                "scopes": list(getattr(api_token, "scopes", None) or []),
-                "workspace": api_token.workspace.slug if api_token is not None and api_token.workspace_id else None,
-                "workspaces": [workspace.slug for workspace in workspaces],
-                "expires_at": getattr(api_token, "expired_at", None),
-            },
-            status=status.HTTP_200_OK,
-        )
+        admin_role = _instance_admin_role(request.user)
+        is_inst_admin = bool(admin_role is not None and admin_role >= INSTANCE_ADMIN_ROLE)
+        is_super = bool(admin_role is not None and admin_role >= INSTANCE_SUPER_ADMIN_ROLE)
+        if is_inst_admin:
+            admin_workspaces = [workspace.slug for workspace in workspaces]
+        else:
+            admin_ws_ids = set(
+                WorkspaceMember.objects.filter(
+                    member=request.user,
+                    is_active=True,
+                    role=20,
+                    workspace_id__in=[workspace.id for workspace in workspaces],
+                ).values_list("workspace_id", flat=True)
+            )
+            admin_workspaces = [workspace.slug for workspace in workspaces if workspace.id in admin_ws_ids]
+        payload = {
+            "active": True,
+            "source": getattr(api_token, "source", None),
+            "scopes": list(getattr(api_token, "scopes", None) or []),
+            "workspace": api_token.workspace.slug if api_token is not None and api_token.workspace_id else None,
+            "workspaces": [workspace.slug for workspace in workspaces],
+            "expires_at": getattr(api_token, "expired_at", None),
+            "is_instance_super_admin": is_super,
+            "admin_workspaces": admin_workspaces,
+        }
+        if is_mcp_request(request, api_token):
+            payload["policy_allowed_scopes"] = list(get_mcp_policy().get("allowed_scopes", []))
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 class UserSettingsV1Endpoint(BaseAPIView):
@@ -155,6 +188,8 @@ class UserSettingsV1Endpoint(BaseAPIView):
             "first_name": user.first_name,
             "last_name": user.last_name,
             "display_name": user.display_name,
+            "avatar_url": user.avatar_url,
+            "cover_image_url": user.cover_image_url,
             "user_timezone": user.user_timezone,
             "language": profile.language,
             "theme": profile.theme,
@@ -203,13 +238,26 @@ class UserSettingsV1Endpoint(BaseAPIView):
             if field in request.data:
                 val = request.data[field]
                 if not isinstance(val, str) or len(val.strip()) > 255:
-                    return Response({field: "Must be a string up to 255 characters."}, status=status.HTTP_400_BAD_REQUEST)
-                setattr(user, field, val.strip())
+                    return Response(
+                        {field: "Must be a string up to 255 characters."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                cleaned = val.strip()
+                if field == "display_name" and not cleaned:
+                    return Response(
+                        {"display_name": "Display name cannot be empty."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                setattr(user, field, cleaned)
                 user_fields.append(field)
 
         if "user_timezone" in request.data:
             tz = request.data["user_timezone"]
             if not isinstance(tz, str) or tz not in pytz.all_timezones_set:
+                return Response({"user_timezone": "Invalid IANA timezone."}, status=status.HTTP_400_BAD_REQUEST)
+            try:
+                zoneinfo.ZoneInfo(tz)
+            except (zoneinfo.ZoneInfoNotFoundError, ValueError, KeyError):
                 return Response({"user_timezone": "Invalid IANA timezone."}, status=status.HTTP_400_BAD_REQUEST)
             user.user_timezone = tz
             user_fields.append("user_timezone")
@@ -227,11 +275,17 @@ class UserSettingsV1Endpoint(BaseAPIView):
                 return Response({"theme": "Must be a JSON object."}, status=status.HTTP_400_BAD_REQUEST)
             bad_keys = set(theme.keys()) - ALLOWED_THEME_KEYS
             if bad_keys:
-                return Response({"theme": f"Unknown theme keys: {', '.join(sorted(bad_keys))}"}, status=status.HTTP_400_BAD_REQUEST)
+                return Response(
+                    {"theme": f"Unknown theme keys: {', '.join(sorted(bad_keys))}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             for k, v in theme.items():
                 if k == "darkPalette":
                     if not isinstance(v, bool):
-                        return Response({"theme": "'darkPalette' must be a boolean."}, status=status.HTTP_400_BAD_REQUEST)
+                        return Response(
+                            {"theme": "'darkPalette' must be a boolean."},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
                 elif k == "theme":
                     if not isinstance(v, str) or v not in ALLOWED_THEME_MODES:
                         return Response(
@@ -240,17 +294,26 @@ class UserSettingsV1Endpoint(BaseAPIView):
                         )
                 elif k in ("primary", "background", "text", "sidebarBackground", "sidebarText"):
                     if v is not None and (not isinstance(v, str) or not HEX_COLOR_RE.match(v)):
-                        return Response({"theme": f"'{k}' must be a hex color like #3f76ff."}, status=status.HTTP_400_BAD_REQUEST)
+                        return Response(
+                            {"theme": f"'{k}' must be a hex color like #3f76ff."},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
                 elif k == "palette":
                     if v is not None and (not isinstance(v, str) or len(v) > 64):
-                        return Response({"theme": "'palette' must be a string up to 64 characters."}, status=status.HTTP_400_BAD_REQUEST)
+                        return Response(
+                            {"theme": "'palette' must be a string up to 64 characters."},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
             profile.theme = {**(profile.theme if isinstance(profile.theme, dict) else {}), **theme}
             profile_fields.append("theme")
 
         if "start_of_the_week" in request.data:
             sow = request.data["start_of_the_week"]
             if not isinstance(sow, int) or isinstance(sow, bool) or not (0 <= sow <= 6):
-                return Response({"start_of_the_week": "Must be an integer from 0 (Sunday) to 6 (Saturday)."}, status=status.HTTP_400_BAD_REQUEST)
+                return Response(
+                    {"start_of_the_week": "Must be an integer from 0 (Sunday) to 6 (Saturday)."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             profile.start_of_the_week = sow
             profile_fields.append("start_of_the_week")
 
@@ -258,7 +321,10 @@ class UserSettingsV1Endpoint(BaseAPIView):
             if field in request.data:
                 val = request.data[field]
                 if val is not None and (not isinstance(val, str) or len(val) > 300):
-                    return Response({field: "Must be a string up to 300 characters or null."}, status=status.HTTP_400_BAD_REQUEST)
+                    return Response(
+                        {field: "Must be a string up to 300 characters or null."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 setattr(profile, field, val)
                 profile_fields.append(field)
 

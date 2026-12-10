@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import {
+  invalidateLookup,
   listOf,
   pageQuery,
   paginated,
@@ -31,9 +32,13 @@ export const contextTools = [
       } catch {
         workspace = null;
       }
+      const tokenScopes = me.token_scopes ?? ctx.tokenInfo?.scopes;
+      const tokenWorkspace =
+        me.token_workspace !== undefined ? me.token_workspace : (ctx.tokenInfo?.workspace ?? undefined);
       return {
         user: {
           id: me.id,
+          ...(me.username !== undefined ? { username: me.username } : {}),
           display_name: me.display_name,
           first_name: me.first_name,
           last_name: me.last_name,
@@ -45,6 +50,8 @@ export const contextTools = [
           ...(me.instance_admin_role !== undefined ? { instance_admin_role: me.instance_admin_role } : {}),
         },
         workspace_slug: workspace,
+        ...(tokenScopes !== undefined ? { token_scopes: tokenScopes } : {}),
+        ...(tokenWorkspace !== undefined ? { token_workspace: tokenWorkspace } : {}),
       };
     },
   }),
@@ -120,12 +127,13 @@ export const contextTools = [
             email: member.email,
             role: member.role,
           };
+          if (member.username !== undefined) entry.username = member.username;
           if (member.membership_id !== undefined) entry.membership_id = member.membership_id;
           return entry;
         })
         .filter((member) => {
           if (!q) return true;
-          return [member.display_name, member.first_name, member.last_name, member.email].some(
+          return [member.username, member.display_name, member.first_name, member.last_name, member.email].some(
             (field) => typeof field === "string" && field.toLowerCase().includes(q)
           );
         });
@@ -189,11 +197,13 @@ export const contextTools = [
     run: async (args, ctx) => {
       const slug = resolveWorkspace(ctx, args.workspace_slug);
       const projectId = await resolveProject(ctx, slug, args.project);
-      return ctx.api.post(`/workspaces/${slug}/projects/${projectId}/labels/`, {
+      const created = await ctx.api.post(`/workspaces/${slug}/projects/${projectId}/labels/`, {
         name: args.name,
         color: args.color,
         description: args.description,
       });
+      invalidateLookup(ctx, `/workspaces/${slug}/projects/${projectId}/labels/`);
+      return created;
     },
   }),
 ];

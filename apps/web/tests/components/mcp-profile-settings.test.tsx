@@ -321,3 +321,25 @@ test("an application can be disconnected after confirmation", async () => {
   expect(userDeleteConnection).toHaveBeenCalledWith("c1");
   expect(userOverview).toHaveBeenCalledTimes(2);
 });
+
+test("assistant preset includes user:settings when policy allows it", async () => {
+  userOverview.mockResolvedValue(
+    overview({
+      policy: {
+        ...overview().policy,
+        allowed_scopes: ["read", "issues:write", "comments:write", "worklogs:write", "user:settings"],
+      },
+    })
+  );
+  userCreateToken.mockResolvedValue({
+    ...token("new", { workspace: null, label: "Мой агент" }),
+    token: "plane_api_new",
+  });
+  await render();
+  await act(async () => buttonByText("Создать токен")!.click());
+  expect(userCreateToken).toHaveBeenCalledWith(
+    expect.objectContaining({
+      scopes: ["read", "issues:write", "comments:write", "worklogs:write", "user:settings"],
+    })
+  );
+});

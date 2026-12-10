@@ -9,6 +9,7 @@ from plane.api.views import (
     ModuleDetailAPIEndpoint,
     ModuleIssueListCreateAPIEndpoint,
     ModuleIssueDetailAPIEndpoint,
+    ModuleIssueBulkRemoveAPIEndpoint,
     ModuleArchiveUnarchiveAPIEndpoint,
 )
 
@@ -27,6 +28,11 @@ urlpatterns = [
         "workspaces/<str:slug>/projects/<uuid:project_id>/modules/<uuid:module_id>/module-issues/",
         ModuleIssueListCreateAPIEndpoint.as_view(http_method_names=["get", "post"]),
         name="module-issues",
+    ),
+    path(
+        "workspaces/<str:slug>/projects/<uuid:project_id>/modules/<uuid:module_id>/module-issues/bulk-remove/",
+        ModuleIssueBulkRemoveAPIEndpoint.as_view(http_method_names=["post"]),
+        name="module-issues-bulk-remove",
     ),
     path(
         "workspaces/<str:slug>/projects/<uuid:project_id>/modules/<uuid:module_id>/module-issues/<uuid:issue_id>/",

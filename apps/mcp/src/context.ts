@@ -1,5 +1,6 @@
 import type { GizmoApiClient } from "./api-client";
 import type { McpConfig } from "./env";
+import type { TokenInfo } from "./oauth";
 
 export interface CachedEntry<T = unknown> {
   until: number;
@@ -30,6 +31,16 @@ export class LookupCache {
     this.store.set(key, { until: Date.now() + this.ttlMs, value });
     return value;
   }
+
+  delete(key: string): void {
+    this.store.delete(key);
+  }
+
+  deletePrefix(prefix: string): void {
+    for (const key of this.store.keys()) {
+      if (key.startsWith(prefix)) this.store.delete(key);
+    }
+  }
 }
 
 /** Per-request context: every MCP request is served with the caller's own API token. */
@@ -40,6 +51,8 @@ export interface ToolContext {
   headerWorkspaceSlug?: string;
   /** Optional shared per-token lookup cache (projects, work item key -> id) */
   lookupCache?: LookupCache;
+  /** Optional token metadata (scopes, workspace binding, admin flags) */
+  tokenInfo?: TokenInfo;
 }
 
 /** An error whose message is safe and useful to show to the model. */

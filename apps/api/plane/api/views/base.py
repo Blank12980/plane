@@ -96,7 +96,10 @@ class TimezoneMixin:
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
         if request.user.is_authenticated:
-            timezone.activate(zoneinfo.ZoneInfo(request.user.user_timezone))
+            try:
+                timezone.activate(zoneinfo.ZoneInfo(request.user.user_timezone))
+            except (zoneinfo.ZoneInfoNotFoundError, ValueError, TypeError):
+                timezone.activate(zoneinfo.ZoneInfo("UTC"))
         else:
             timezone.deactivate()
 

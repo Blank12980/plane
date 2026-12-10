@@ -119,4 +119,52 @@ describe("HTTP transport", () => {
     expect(api.calls.at(-1)?.headers["x-mcp-tool"]).toBe("whoami");
     await client.close();
   });
+
+  it("inspects regular tokens on tools/list to filter tools and auto-resolve single workspace", async () => {
+    const api = mockApi({
+      ...baseRoutes,
+      "GET /users/me/token/": () => ({
+        active: true,
+        source: "mcp",
+        scopes: ["read", "user:settings"],
+        workspace: null,
+        workspaces: [WS],
+        admin_workspaces: [],
+        is_instance_super_admin: false,
+        policy_allowed_scopes: ["read", "user:settings"],
+      }),
+    });
+    const app = createApp({
+      config: loadConfig({ APP_BASE_URL: "https://pm.example.com", API_BASE_URL: "http://api:8000" }),
+      fetch: api.fetch,
+    });
+    server = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const url = `http://127.0.0.1:${port}`;
+
+    const listRes = await fetch(`${url}/mcp`, {
+      method: "POST",
+      headers: { ...headers, Authorization: "Bearer plane_api_scoped" },
+      body: rpc(1, "tools/list"),
+    });
+    expect(listRes.status).toBe(200);
+    const listData = (await listRes.json()) as { result: { tools: { name: string }[] } };
+    const names = listData.result.tools.map((t) => t.name);
+    expect(names).toContain("update_my_settings");
+    expect(names).not.toContain("create_work_item");
+
+    // Subsequent call without X-Workspace-Slug auto-resolves the single workspace from the inspected token
+    const whoamiRes = await fetch(`${url}/mcp`, {
+      method: "POST",
+      headers: { ...headers, Authorization: "Bearer plane_api_scoped" },
+      body: rpc(2, "tools/call", { name: "whoami", arguments: {} }),
+    });
+    expect(whoamiRes.status).toBe(200);
+    const whoamiBody = JSON.parse(
+      ((await whoamiRes.json()) as { result: { content: { text: string }[] } }).result.content[0].text
+    );
+    expect(whoamiBody.workspace_slug).toBe(WS);
+  });
 });

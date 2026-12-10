@@ -323,6 +323,7 @@ def test_the_consent_screen_shows_what_is_asked_and_needs_a_signed_in_user(two_w
         "issues:write",
         "comments:write",
         "worklogs:write",
+        "user:settings",
     ]
 
     assert user_client(create_user).get("/api/oauth/authorize/missing/").status_code == 404

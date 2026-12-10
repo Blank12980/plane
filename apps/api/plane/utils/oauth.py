@@ -42,7 +42,7 @@ MAX_REDIRECT_URIS = 5
 MAX_CLIENT_NAME = 100
 MAX_CONNECTIONS_PER_USER = 30
 # What an application gets when it does not ask for particular scopes.
-DEFAULT_CONNECT_SCOPES = ("read", "issues:write", "comments:write", "worklogs:write")
+DEFAULT_CONNECT_SCOPES = ("read", "issues:write", "comments:write", "worklogs:write", "user:settings")
 
 MCP_RESOURCE_PATH = "/mcp"
 AUTHORIZE_PATH = "/auth/oauth/authorize/"

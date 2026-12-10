@@ -16,6 +16,7 @@ from .state import (
 
 from .issue import (
     WorkspaceIssueAPIEndpoint,
+    IssueBulkUpdateAPIEndpoint,
     IssueListCreateAPIEndpoint,
     IssueDetailAPIEndpoint,
     LabelListCreateAPIEndpoint,
@@ -37,6 +38,7 @@ from .cycle import (
     CycleDetailAPIEndpoint,
     CycleIssueListCreateAPIEndpoint,
     CycleIssueDetailAPIEndpoint,
+    CycleIssueBulkRemoveAPIEndpoint,
     TransferCycleIssueAPIEndpoint,
     CycleArchiveUnarchiveAPIEndpoint,
 )
@@ -46,6 +48,7 @@ from .module import (
     ModuleDetailAPIEndpoint,
     ModuleIssueListCreateAPIEndpoint,
     ModuleIssueDetailAPIEndpoint,
+    ModuleIssueBulkRemoveAPIEndpoint,
     ModuleArchiveUnarchiveAPIEndpoint,
 )
 

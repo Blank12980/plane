@@ -40,10 +40,28 @@ def test_v1_mcp_three_tier_authorization_matrix():
 
     # --- Tier 1: Regular member can manage own settings/notifications, blocked from workspace/instance admin ---
     member_client = _client_for(member, scopes=["read", "user:settings", "workspace:admin", "instance:admin"])
+    me_res = member_client.get("/api/v1/users/me/")
+    assert me_res.status_code == 200
+    assert me_res.json()["username"] == "member_u"
+    assert me_res.json()["token_scopes"] == ["read", "user:settings", "workspace:admin", "instance:admin"]
+
+    token_res = member_client.get("/api/v1/users/me/token/", HTTP_X_MCP_TOOL="token_inspect")
+    assert token_res.status_code == 200
+    assert token_res.json()["is_instance_super_admin"] is False
+    assert token_res.json()["admin_workspaces"] == []
+    assert "user:settings" in token_res.json()["policy_allowed_scopes"]
+
     assert member_client.get("/api/v1/users/me/settings/").status_code == 200
     assert (
         member_client.patch("/api/v1/users/me/settings/", {"user_timezone": "Europe/Moscow"}, format="json").status_code
         == 200
+    )
+    assert (
+        member_client.patch("/api/v1/users/me/settings/", {"display_name": "   "}, format="json").status_code == 400
+    )
+    assert (
+        member_client.patch("/api/v1/users/me/settings/", {"user_timezone": "Mars/Olympus"}, format="json").status_code
+        == 400
     )
     assert (
         member_client.patch(
@@ -52,7 +70,10 @@ def test_v1_mcp_three_tier_authorization_matrix():
         == 200
     )
     # Member cannot modify workspace settings even if token has workspace:admin scope
-    assert member_client.patch(f"/api/v1/workspaces/{ws.slug}/settings/", {"name": "Hacked"}, format="json").status_code == 403
+    assert (
+        member_client.patch(f"/api/v1/workspaces/{ws.slug}/settings/", {"name": "Hacked"}, format="json").status_code
+        == 403
+    )
     # Member cannot access instance admin endpoints even if token has instance:admin scope
     assert member_client.get("/api/v1/instance/").status_code == 403
     assert member_client.get("/api/v1/instance/smtp/").status_code == 403

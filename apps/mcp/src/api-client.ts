@@ -9,6 +9,14 @@ const MAX_429_RETRIES = 2;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function isDrfRateLimitBody(body: unknown): boolean {
+  return (
+    typeof body === "object" &&
+    body !== null &&
+    (body as Record<string, unknown>).error_message === "RATE_LIMIT_EXCEEDED"
+  );
+}
+
 export function parseRetryAfterSeconds(header: string | null, body: unknown): number | undefined {
   if (header) {
     const trimmed = header.trim();
@@ -165,7 +173,12 @@ export class GizmoApiClient {
     if (!response.ok) {
       const retryAfter =
         response.status === 429 ? parseRetryAfterSeconds(response.headers.get("retry-after"), data) : undefined;
-      if (response.status === 429 && canRetry429 && attempt < MAX_429_RETRIES && this.max429RetryWaitMs > 0) {
+      if (
+        response.status === 429 &&
+        (canRetry429 || isDrfRateLimitBody(data)) &&
+        attempt < MAX_429_RETRIES &&
+        this.max429RetryWaitMs > 0
+      ) {
         const waitMs = retryAfter !== undefined ? retryAfter * 1000 : 1000 * (attempt + 1);
         if (waitMs <= this.max429RetryWaitMs) {
           await sleep(waitMs);

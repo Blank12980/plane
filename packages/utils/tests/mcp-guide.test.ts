@@ -6,7 +6,12 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildMcpAgentPrompt, buildMcpOAuthConfigs, mcpOAuthMetadataUrl } from "../src/mcp-guide.ts";
+import {
+  buildMcpAgentPrompt,
+  buildMcpOAuthConfigs,
+  mcpOAuthMetadataUrl,
+  resolveMcpScopePresets,
+} from "../src/mcp-guide.ts";
 
 const endpoint = "https://gizmo.example.com/mcp";
 
@@ -58,4 +63,22 @@ test("OAuth snippets never contain a token or headers", () => {
     assert.ok(config.snippet.includes(endpoint), config.id);
     assert.doesNotMatch(config.snippet, /Bearer|headers|Authorization:/i, config.id);
   }
+});
+
+test("resolveMcpScopePresets includes user:settings when allowed and omits it cleanly otherwise", () => {
+  const withSettings = resolveMcpScopePresets([
+    "read",
+    "issues:write",
+    "comments:write",
+    "worklogs:write",
+    "user:settings",
+  ]);
+  const assistant = withSettings.find((p) => p.id === "assistant");
+  assert.ok(assistant);
+  assert.ok(assistant.scopes.includes("user:settings"));
+
+  const withoutSettings = resolveMcpScopePresets(["read", "issues:write", "comments:write", "worklogs:write"]);
+  const assistantNoSettings = withoutSettings.find((p) => p.id === "assistant");
+  assert.ok(assistantNoSettings);
+  assert.ok(!assistantNoSettings.scopes.includes("user:settings"));
 });

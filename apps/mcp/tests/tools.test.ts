@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { GizmoApiClient } from "../src/api-client";
 import { loadConfig } from "../src/env";
-import { createMcpServer } from "../src/server";
+import { allTools, createMcpServer, filterToolsForToken } from "../src/server";
 import { ISSUE_ID, PROJECT_ID, STATE_ID, TAG_ID, USER_ID, WS, baseRoutes, issue, mockApi } from "./mock-api";
 
 let activeClient: Client | undefined;
@@ -42,6 +42,14 @@ const call = async (c: Client, name: string, args: Record<string, unknown> = {})
   return { isError: Boolean(result.isError), data, text };
 };
 
+const hasPropertyNames = (node: unknown): boolean => {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node)) return node.some(hasPropertyNames);
+  const record = node as Record<string, unknown>;
+  if ("propertyNames" in record) return true;
+  return Object.values(record).some(hasPropertyNames);
+};
+
 afterEach(async () => {
   await activeClient?.close();
   activeClient = undefined;
@@ -63,8 +71,10 @@ describe("tool catalogue", () => {
         "admin_manage_workspace",
         "admin_manage_workspace_members",
         "admin_update_user",
+        "bulk_update_work_items",
         "create_cycle",
         "create_label",
+        "create_module",
         "create_tag",
         "create_work_item",
         "create_workspace_webhook",
@@ -84,10 +94,12 @@ describe("tool catalogue", () => {
         "get_workspace_settings",
         "list_activity",
         "list_comments",
+        "list_cycle_work_items",
         "list_cycles",
         "list_intake",
         "list_labels",
         "list_members",
+        "list_module_work_items",
         "list_modules",
         "list_projects",
         "list_states",
@@ -99,6 +111,8 @@ describe("tool catalogue", () => {
         "list_workspace_webhooks",
         "log_time",
         "manage_telegram_webhook",
+        "remove_work_items_from_cycle",
+        "remove_work_items_from_module",
         "remove_workspace_member",
         "search_comments",
         "search_work_items",
@@ -115,6 +129,7 @@ describe("tool catalogue", () => {
         "update_comment",
         "update_instance_settings",
         "update_mcp_settings",
+        "update_module",
         "update_my_notifications",
         "update_my_settings",
         "update_project_settings",
@@ -141,8 +156,98 @@ describe("tool catalogue", () => {
     expect(byName.update_my_notifications.description).toContain("user:settings");
     expect(byName.update_workspace_settings.description).toContain("workspace:admin");
     expect(byName.update_smtp_settings.description).toContain("instance:admin");
-    // every tool accepts an explicit workspace
-    for (const tool of tools) expect(Object.keys(tool.inputSchema.properties ?? {})).toContain("workspace_slug");
+    // every tool accepts an explicit workspace and never emits propertyNames in JSON Schema
+    for (const tool of tools) {
+      expect(Object.keys(tool.inputSchema.properties ?? {})).toContain("workspace_slug");
+      expect(hasPropertyNames(tool.inputSchema)).toBe(false);
+    }
+  });
+
+  it("filters tools by token scopes, policy, and admin role", () => {
+    const readOnly = filterToolsForToken(allTools, {
+      source: "mcp",
+      scopes: ["read"],
+      workspace: WS,
+      workspaces: [WS],
+      admin_workspaces: [],
+      is_instance_super_admin: false,
+    }).map((t) => t.name);
+    expect(readOnly).toContain("get_my_settings");
+    expect(readOnly).toContain("list_module_work_items");
+    expect(readOnly).not.toContain("update_my_settings");
+    expect(readOnly).not.toContain("bulk_update_work_items");
+    expect(readOnly).not.toContain("get_instance_settings");
+
+    const assistant = filterToolsForToken(allTools, {
+      source: "oauth",
+      scopes: ["read", "issues:write", "comments:write", "worklogs:write", "user:settings"],
+      workspace: null,
+      workspaces: [WS],
+      admin_workspaces: [],
+      is_instance_super_admin: false,
+      policy_allowed_scopes: ["read", "issues:write", "comments:write", "worklogs:write", "user:settings"],
+    }).map((t) => t.name);
+    expect(assistant).toContain("update_my_settings");
+    expect(assistant).toContain("update_my_notifications");
+    expect(assistant).toContain("bulk_update_work_items");
+    expect(assistant).not.toContain("update_workspace_settings");
+    expect(assistant).not.toContain("get_instance_settings");
+    expect(assistant.indexOf("update_my_settings")).toBeLessThan(25);
+    expect(assistant.indexOf("update_my_notifications")).toBeLessThan(25);
+    expect(assistant.length).toBeLessThan(45);
+
+    const wsAdmin = filterToolsForToken(allTools, {
+      source: "mcp",
+      scopes: ["read", "workspace:admin"],
+      workspace: WS,
+      workspaces: [WS],
+      admin_workspaces: [WS],
+      is_instance_super_admin: false,
+    }).map((t) => t.name);
+    expect(wsAdmin).toContain("update_workspace_settings");
+    expect(wsAdmin).not.toContain("get_instance_settings");
+
+    const nonAdminWithWsScope = filterToolsForToken(allTools, {
+      source: "mcp",
+      scopes: ["read", "workspace:admin"],
+      workspace: WS,
+      workspaces: [WS],
+      admin_workspaces: [],
+      is_instance_super_admin: false,
+    }).map((t) => t.name);
+    expect(nonAdminWithWsScope).not.toContain("update_workspace_settings");
+
+    const boundSuper = filterToolsForToken(allTools, {
+      source: "mcp",
+      scopes: ["read", "instance:admin"],
+      workspace: WS,
+      workspaces: [WS],
+      admin_workspaces: [WS],
+      is_instance_super_admin: true,
+    }).map((t) => t.name);
+    expect(boundSuper).not.toContain("get_instance_settings");
+
+    const unboundSuper = filterToolsForToken(allTools, {
+      source: "mcp",
+      scopes: ["read", "instance:admin"],
+      workspace: null,
+      workspaces: [WS],
+      admin_workspaces: [WS],
+      is_instance_super_admin: true,
+    }).map((t) => t.name);
+    expect(unboundSuper).toContain("get_instance_settings");
+
+    const legacyUnscoped = filterToolsForToken(allTools, {
+      source: "api",
+      scopes: [],
+      workspace: null,
+      workspaces: [WS],
+      admin_workspaces: [WS],
+      is_instance_super_admin: true,
+    }).map((t) => t.name);
+    expect(legacyUnscoped).toContain("update_my_settings");
+    expect(legacyUnscoped).toContain("update_workspace_settings");
+    expect(legacyUnscoped).not.toContain("get_instance_settings");
   });
 
   it("exposes prompts and resource templates", async () => {
@@ -335,28 +440,115 @@ describe("work item tools", () => {
     });
   });
 
-  it("list_work_items includes keys, urls, comment counts, server-side filters and caches project lookup", async () => {
+  it("list_work_items resolves module, cycle, tag, assignee='none', supports all:true, and caches project lookup", async () => {
+    const MODULE_ID = "77777777-7777-4777-8777-777777777777";
+    const CYCLE_ID = "88888888-8888-4888-8888-888888888888";
     const { client, api } = await connect({
-      [`GET /workspaces/${WS}/projects/${PROJECT_ID}/work-items/`]: () => ({
-        results: [{ ...issue, comment_count: 4 }],
-        next_page_results: false,
+      [`GET /workspaces/${WS}/projects/${PROJECT_ID}/modules/`]: () => ({
+        results: [{ id: MODULE_ID, name: "Административная панель" }],
       }),
+      [`GET /workspaces/${WS}/projects/${PROJECT_ID}/cycles/`]: () => ({
+        results: [{ id: CYCLE_ID, name: "Sprint 1" }],
+      }),
+      [`GET /workspaces/${WS}/projects/${PROJECT_ID}/work-items/`]: ({ query }) =>
+        query.cursor
+          ? {
+              results: [{ ...issue, id: "99999999-9999-4999-8999-999999999999", sequence_id: 13 }],
+              next_page_results: false,
+            }
+          : {
+              results: [{ ...issue, comment_count: 4, module_ids: [MODULE_ID], cycle_id: CYCLE_ID }],
+              next_page_results: true,
+              next_cursor: "p2",
+              total_results: 2,
+            },
     });
-    const { data } = await call(client, "list_work_items", {
+    const { data, isError } = await call(client, "list_work_items", {
       project: "WEB",
+      module: "Административная панель",
+      cycle: "Sprint 1",
+      tag: "Backend",
+      assignee: "none",
       has_comments: true,
       state_group: "started",
+      all: true,
     });
+    expect(isError).toBe(false);
+    expect(data.results).toHaveLength(2);
     expect(data.results[0]).toMatchObject({
       id: ISSUE_ID,
       key: "WEB-12",
       comment_count: 4,
+      module_ids: [MODULE_ID],
+      cycle_id: CYCLE_ID,
       url: "https://pm.example.com/acme/browse/WEB-12/",
     });
     const listCall = api.calls.find((c) => c.path.endsWith("/work-items/"));
-    expect(listCall?.query).toMatchObject({ has_comments: "true", state_group: "started" });
+    expect(listCall?.query).toMatchObject({
+      module: MODULE_ID,
+      cycle: CYCLE_ID,
+      tag: TAG_ID,
+      assignee: "none",
+      has_comments: "true",
+      state_group: "started",
+    });
     await call(client, "list_work_items", { project: "WEB" });
     expect(api.calls.filter((c) => c.path === `/workspaces/${WS}/projects/`)).toHaveLength(1);
+  });
+
+  it("bulk_update_work_items supports filter, dry_run, expected_count, and incremental/direct updates", async () => {
+    const MODULE_ID = "77777777-7777-4777-8777-777777777777";
+    const { client, api } = await connect({
+      [`GET /workspaces/${WS}/projects/${PROJECT_ID}/modules/`]: () => ({
+        results: [{ id: MODULE_ID, name: "Административная панель" }],
+      }),
+      [`GET /workspaces/${WS}/projects/${PROJECT_ID}/members/`]: () => [
+        { id: USER_ID, username: "igor.nikolaev", display_name: "Игорь Николаев", email: "igor@example.com" },
+      ],
+      [`POST /workspaces/${WS}/projects/${PROJECT_ID}/work-items/bulk-update/`]: ({ body }) => ({
+        dry_run: Boolean((body as Record<string, unknown>).dry_run),
+        matched_count: 77,
+        updated_count: (body as Record<string, unknown>).dry_run ? undefined : 77,
+      }),
+    });
+
+    const conflicting = await call(client, "bulk_update_work_items", {
+      project: "WEB",
+      work_items: ["WEB-12"],
+      assignees: [USER_ID],
+      add_assignees: [USER_ID],
+    });
+    expect(conflicting.isError).toBe(true);
+
+    const dry = await call(client, "bulk_update_work_items", {
+      project: "WEB",
+      filter: { module: "Административная панель" },
+      state: "In Progress",
+      assignees: ["igor.nikolaev"],
+      dry_run: true,
+    });
+    expect(dry.isError).toBe(false);
+    expect(dry.data.matched_count).toBe(77);
+    expect(api.calls.at(-1)?.body).toEqual({
+      filter: { module: MODULE_ID },
+      updates: { state: STATE_ID, assignees: [USER_ID] },
+      dry_run: true,
+    });
+
+    const applied = await call(client, "bulk_update_work_items", {
+      project: "WEB",
+      filter: { module: "Административная панель" },
+      state: "In Progress",
+      add_assignees: ["Игорь Николаев"],
+      expected_count: 77,
+    });
+    expect(applied.isError).toBe(false);
+    expect(applied.data.updated_count).toBe(77);
+    expect(api.calls.at(-1)?.body).toEqual({
+      filter: { module: MODULE_ID },
+      updates: { state: STATE_ID, add_assignees: [USER_ID] },
+      expected_count: 77,
+    });
   });
 });
 
@@ -556,6 +748,91 @@ describe("planning tools", () => {
     expect(api.calls.at(-1)?.body).toEqual({ status: 1 });
     expect(data.status).toBe(1);
   });
+
+  it("supports module and cycle listing, creation, update, and bulk removal", async () => {
+    const MODULE_ID = "77777777-7777-4777-8777-777777777777";
+    const CYCLE_ID = "88888888-8888-4888-8888-888888888888";
+    const { client, api } = await connect({
+      [`GET /workspaces/${WS}/projects/${PROJECT_ID}/modules/`]: () => ({
+        results: [{ id: MODULE_ID, name: "Административная панель" }],
+      }),
+      [`GET /workspaces/${WS}/projects/${PROJECT_ID}/cycles/`]: () => ({
+        results: [{ id: CYCLE_ID, name: "Sprint 5" }],
+      }),
+      [`GET /workspaces/${WS}/projects/${PROJECT_ID}/modules/${MODULE_ID}/module-issues/`]: ({ query }) =>
+        query.cursor
+          ? {
+              results: [{ ...issue, id: "99999999-9999-4999-8999-999999999999", sequence_id: 13 }],
+              next_page_results: false,
+            }
+          : { results: [issue], next_page_results: true, next_cursor: "p2" },
+      [`GET /workspaces/${WS}/projects/${PROJECT_ID}/cycles/${CYCLE_ID}/cycle-issues/`]: () => ({
+        results: [issue],
+        next_page_results: false,
+      }),
+      [`POST /workspaces/${WS}/projects/${PROJECT_ID}/modules/`]: ({ body }) => ({
+        status: 201,
+        body: { id: MODULE_ID, ...(body as object) },
+      }),
+      [`PATCH /workspaces/${WS}/projects/${PROJECT_ID}/modules/${MODULE_ID}/`]: ({ body }) => ({
+        status: 200,
+        body: { id: MODULE_ID, ...(body as object) },
+      }),
+      [`POST /workspaces/${WS}/projects/${PROJECT_ID}/modules/${MODULE_ID}/module-issues/bulk-remove/`]: () => ({
+        module_id: MODULE_ID,
+        removed_ids: [ISSUE_ID],
+        removed_count: 1,
+      }),
+      [`POST /workspaces/${WS}/projects/${PROJECT_ID}/cycles/${CYCLE_ID}/cycle-issues/bulk-remove/`]: () => ({
+        cycle_id: CYCLE_ID,
+        removed_ids: [ISSUE_ID],
+        removed_count: 1,
+      }),
+    });
+
+    const modItems = await call(client, "list_module_work_items", {
+      project: "WEB",
+      module: "Административная панель",
+      all: true,
+    });
+    expect(modItems.isError).toBe(false);
+    expect(modItems.data.module_id).toBe(MODULE_ID);
+    expect(modItems.data.results).toHaveLength(2);
+    expect(modItems.data.results[0].key).toBe("WEB-12");
+
+    const cycItems = await call(client, "list_cycle_work_items", { project: "WEB", cycle: "Sprint 5" });
+    expect(cycItems.isError).toBe(false);
+    expect(cycItems.data.cycle_id).toBe(CYCLE_ID);
+    expect(cycItems.data.results).toHaveLength(1);
+
+    const createdMod = await call(client, "create_module", { project: "WEB", name: "Billing", lead: "me" });
+    expect(createdMod.isError).toBe(false);
+    expect(api.calls.at(-1)?.body).toMatchObject({ name: "Billing", lead: USER_ID });
+
+    const updatedMod = await call(client, "update_module", {
+      project: "WEB",
+      module: "Административная панель",
+      status: "in-progress",
+    });
+    expect(updatedMod.isError).toBe(false);
+    expect(api.calls.at(-1)?.body).toEqual({ status: "in-progress" });
+
+    const removedMod = await call(client, "remove_work_items_from_module", {
+      project: "WEB",
+      module: "Административная панель",
+      work_items: ["WEB-12"],
+    });
+    expect(removedMod.isError).toBe(false);
+    expect(removedMod.data.removed_count).toBe(1);
+
+    const removedCyc = await call(client, "remove_work_items_from_cycle", {
+      project: "WEB",
+      cycle: "Sprint 5",
+      work_items: ["WEB-12"],
+    });
+    expect(removedCyc.isError).toBe(false);
+    expect(removedCyc.data.removed_count).toBe(1);
+  });
 });
 
 describe("monthly hours limits", () => {
@@ -636,8 +913,19 @@ describe("tokens for several workspaces", () => {
 });
 
 describe("user settings, workspace admin, and instance superadmin tools", () => {
-  it("reads and updates user settings, notifications, and Telegram linking", async () => {
+  it("reads and updates profile settings, notifications, and Telegram linking", async () => {
     const { client, api } = await connect({
+      "GET /users/me/settings/": () => ({
+        id: USER_ID,
+        username: "agent",
+        display_name: "Agent",
+        user_timezone: "UTC",
+        language: "ru",
+      }),
+      "PATCH /users/me/settings/": ({ body }) => ({
+        id: USER_ID,
+        ...(body as Record<string, unknown>),
+      }),
       "GET /users/me/notification-preferences/": () => ({
         email_enabled: true,
         telegram_enabled: false,
@@ -659,9 +947,31 @@ describe("user settings, workspace admin, and instance superadmin tools", () => 
       "DELETE /users/me/telegram/": () => ({ unlinked: true }),
     });
 
+    const mySettings = await call(client, "get_my_settings");
+    expect(mySettings.isError).toBe(false);
+    expect(mySettings.data.username).toBe("agent");
+
+    const updatedSettings = await call(client, "update_my_settings", {
+      display_name: "Иван Иванов",
+      user_timezone: "Europe/Moscow",
+      theme: { theme: "dark", primary: "#3f76ff", sidebarBackground: "#111111", palette: "ocean", darkPalette: true },
+    });
+    expect(updatedSettings.isError).toBe(false);
+    expect(updatedSettings.data.theme).toMatchObject({ sidebarBackground: "#111111", palette: "ocean" });
+
     const prefs = await call(client, "get_my_notifications", { include_scopes: true });
     expect(prefs.isError).toBe(false);
     expect(prefs.data.available_scopes.workspaces).toHaveLength(1);
+
+    const badOverrideKey = await call(client, "update_my_notifications", {
+      email_preferences: {
+        workspace_overrides: {
+          "not-a-uuid": { enabled: false },
+        },
+      },
+    });
+    expect(badOverrideKey.isError).toBe(true);
+    expect(badOverrideKey.text).toContain("Invalid UUID key");
 
     const updated = await call(client, "update_my_notifications", {
       telegram_enabled: true,
@@ -669,6 +979,9 @@ describe("user settings, workspace admin, and instance superadmin tools", () => 
         events: { mention: true, property_change: false },
         delivery_mode: "immediate",
         quiet_hours: { enabled: true, start: "22:00", end: "08:00", mute: true },
+        workspace_overrides: {
+          "11111111-1111-4111-8111-111111111111": { enabled: true },
+        },
       },
     });
     expect(updated.isError).toBe(false);

@@ -27,12 +27,12 @@ class UserLiteSerializer(BaseSerializer):
         model = User
         fields = [
             "id",
+            "username",
             "first_name",
             "last_name",
             "email",
             "avatar",
             "avatar_url",
             "display_name",
-            "email",
         ]
         read_only_fields = fields

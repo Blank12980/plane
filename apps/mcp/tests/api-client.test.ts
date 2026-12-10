@@ -68,6 +68,32 @@ describe("GizmoApiClient", () => {
     expect(error.status).toBe(429);
     expect(error.retryAfterSeconds).toBe(12);
     expect(error.message).toContain("retry after 12 seconds");
+
+    vi.useFakeTimers();
+    try {
+      let patchAttempts = 0;
+      const patchClient = new GizmoApiClient({
+        baseUrl: "http://api:8000",
+        apiKey: "k",
+        max429RetryWaitMs: 2000,
+        fetch: async () => {
+          patchAttempts++;
+          if (patchAttempts === 1) {
+            return new Response(
+              JSON.stringify({ error_code: 5900, error_message: "RATE_LIMIT_EXCEEDED", retry_after: 1 }),
+              { status: 429 }
+            );
+          }
+          return new Response(JSON.stringify({ patched: true }), { status: 200 });
+        },
+      });
+      const patchPromise = patchClient.patch("/x/", { name: "ok" });
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(patchPromise).resolves.toEqual({ patched: true });
+      expect(patchAttempts).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reports unreachable API and timeouts", async () => {

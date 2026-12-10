@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
 
-import { ToolInputError, type ToolContext } from "../src/context";
+import { LookupCache, ToolInputError, type ToolContext } from "../src/context";
 import { GizmoApiClient } from "../src/api-client";
 import { loadConfig } from "../src/env";
 import {
   clampPerPage,
   collectPages,
+  invalidateLookup,
   paginated,
   parseDuration,
+  resolveMember,
+  resolveMembers,
+  resolveModule,
   resolveProject,
   resolveState,
   resolveWorkspace,
@@ -16,7 +20,7 @@ import {
   summarizeWorkItem,
   textToHtml,
 } from "../src/helpers";
-import { mockApi, PROJECT_ID, STATE_ID, WS } from "./mock-api";
+import { mockApi, PROJECT_ID, STATE_ID, USER_ID, WS } from "./mock-api";
 
 const ctx = (defaultWorkspaceSlug?: string, headerWorkspaceSlug?: string) =>
   ({ config: { ...loadConfig({}), defaultWorkspaceSlug }, headerWorkspaceSlug }) as unknown as ToolContext;
@@ -97,9 +101,18 @@ describe("text helpers", () => {
       id: "i1",
       sequence_id: 42,
       project: { id: "p1", identifier: "MM" },
+      module_ids: ["m1"],
+      cycle_id: "c1",
       comment_count: 3,
     });
-    expect(wi).toMatchObject({ id: "i1", project: "p1", key: "MM-42", comment_count: 3 });
+    expect(wi).toMatchObject({
+      id: "i1",
+      project: "p1",
+      key: "MM-42",
+      module_ids: ["m1"],
+      cycle_id: "c1",
+      comment_count: 3,
+    });
   });
 });
 
@@ -160,6 +173,87 @@ describe("pagination", () => {
       }
     );
     expect(collected).toEqual({ results: [1, 2, 3], total_results: 3, next_cursor: null });
+  });
+
+  it("caches full lookup lists, invalidates cleanly, and detects ambiguous names", async () => {
+    const modPath = `/workspaces/${WS}/projects/${PROJECT_ID}/modules/`;
+    const dupMod = "77777777-7777-4777-8777-777777777777";
+    let calls = 0;
+    const api = mockApi({
+      [`GET ${modPath}`]: () => {
+        calls++;
+        return {
+          results: [
+            { id: dupMod, name: "Admin" },
+            { id: "88888888-8888-4888-8888-888888888888", name: "Billing" },
+          ],
+          next_page_results: false,
+        };
+      },
+    });
+    const context: ToolContext = {
+      config: loadConfig({}),
+      api: new GizmoApiClient({ baseUrl: "http://api:8000", apiKey: "test", fetch: api.fetch }),
+      lookupCache: new LookupCache(),
+    };
+    expect(await resolveModule(context, WS, PROJECT_ID, "Admin")).toBe(dupMod);
+    expect(await resolveModule(context, WS, PROJECT_ID, "Billing")).toBe("88888888-8888-4888-8888-888888888888");
+    expect(calls).toBe(1);
+    invalidateLookup(context, modPath);
+    expect(await resolveModule(context, WS, PROJECT_ID, "Admin")).toBe(dupMod);
+    expect(calls).toBe(2);
+
+    const ambApi = mockApi({
+      [`GET ${modPath}`]: () => ({
+        results: [
+          { id: dupMod, name: "Admin" },
+          { id: "99999999-9999-4999-8999-999999999999", name: "admin" },
+        ],
+        next_page_results: false,
+      }),
+    });
+    const ambCtx: ToolContext = {
+      config: loadConfig({}),
+      api: new GizmoApiClient({ baseUrl: "http://api:8000", apiKey: "test2", fetch: ambApi.fetch }),
+      lookupCache: new LookupCache(),
+    };
+    await expect(resolveModule(ambCtx, WS, PROJECT_ID, "Admin")).rejects.toThrow("Multiple modules match");
+  });
+
+  it("resolves members by UUID, 'me', username, full name, display name, or email", async () => {
+    const u2 = "66666666-6666-4666-8666-666666666666";
+    const u3 = "77777777-7777-4777-8777-777777777777";
+    const api = mockApi({
+      "GET /users/me/": () => ({ id: USER_ID }),
+      [`GET /workspaces/${WS}/projects/${PROJECT_ID}/members/`]: () => [
+        {
+          id: u2,
+          username: "igor.nikolaev",
+          first_name: "Игорь",
+          last_name: "Николаев",
+          display_name: "Игорь Н.",
+          email: "igor@example.com",
+        },
+        {
+          id: u3,
+          username: "ivan.petrov",
+          first_name: "Иван",
+          last_name: "Петров",
+          display_name: "Иван П.",
+          email: "ivan@example.com",
+        },
+      ],
+    });
+    const context: ToolContext = {
+      config: loadConfig({}),
+      api: new GizmoApiClient({ baseUrl: "http://api:8000", apiKey: "test", fetch: api.fetch }),
+      lookupCache: new LookupCache(),
+    };
+    expect(await resolveMember(context, WS, PROJECT_ID, "me")).toBe(USER_ID);
+    expect(
+      await resolveMembers(context, WS, PROJECT_ID, ["igor.nikolaev", "Игорь Николаев", "ivan@example.com"])
+    ).toEqual([u2, u2, u3]);
+    await expect(resolveMember(context, WS, PROJECT_ID, "@example.com")).rejects.toThrow("Multiple members match");
   });
 });
 

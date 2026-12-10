@@ -5,6 +5,7 @@
 from django.urls import path
 
 from plane.api.views import (
+    IssueBulkUpdateAPIEndpoint,
     IssueListCreateAPIEndpoint,
     IssueDetailAPIEndpoint,
     IssueLinkListCreateAPIEndpoint,
@@ -110,6 +111,11 @@ new_url_patterns = [
         "workspaces/<str:slug>/projects/<uuid:project_id>/work-items/",
         IssueListCreateAPIEndpoint.as_view(http_method_names=["get", "post"]),
         name="work-item-list",
+    ),
+    path(
+        "workspaces/<str:slug>/projects/<uuid:project_id>/work-items/bulk-update/",
+        IssueBulkUpdateAPIEndpoint.as_view(http_method_names=["post"]),
+        name="work-item-bulk-update",
     ),
     path(
         "workspaces/<str:slug>/projects/<uuid:project_id>/work-items/<uuid:pk>/",

@@ -70,15 +70,15 @@ Gizmo сам является сервером авторизации OAuth 2.1 
 MCP авторизации: метаданные защищённого ресурса (RFC 9728), метаданные сервера (RFC 8414), динамическая регистрация
 клиентов (RFC 7591), код авторизации с обязательным PKCE `S256`, `resource` (RFC 8707), отзыв (RFC 7009).
 
-| Что                                | Адрес                                                             |
-| ---------------------------------- | ----------------------------------------------------------------- |
-| Метаданные ресурса                 | `/.well-known/oauth-protected-resource[/mcp]`                     |
-| Метаданные сервера                 | `/.well-known/oauth-authorization-server`                         |
-| Регистрация клиента                | `POST /auth/oauth/register/`                                      |
-| Авторизация (браузер)              | `GET /auth/oauth/authorize/` → экран согласия `/oauth/authorize` |
-| Токены                             | `POST /auth/oauth/token/` (`authorization_code`, `refresh_token`) |
-| Отзыв                              | `POST /auth/oauth/revoke/`                                        |
-| Экран согласия (сессия пользователя) | `GET|POST /api/oauth/authorize/{request_id}/`                   |
+| Что                                  | Адрес                                                             |
+| ------------------------------------ | ----------------------------------------------------------------- | ---------------------------------------- |
+| Метаданные ресурса                   | `/.well-known/oauth-protected-resource[/mcp]`                     |
+| Метаданные сервера                   | `/.well-known/oauth-authorization-server`                         |
+| Регистрация клиента                  | `POST /auth/oauth/register/`                                      |
+| Авторизация (браузер)                | `GET /auth/oauth/authorize/` → экран согласия `/oauth/authorize`  |
+| Токены                               | `POST /auth/oauth/token/` (`authorization_code`, `refresh_token`) |
+| Отзыв                                | `POST /auth/oauth/revoke/`                                        |
+| Экран согласия (сессия пользователя) | `GET                                                              | POST /api/oauth/authorize/{request_id}/` |
 
 Без токена MCP-сервер отвечает `401` с заголовком `WWW-Authenticate: Bearer ... resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`.
 Токены OAuth (`plane_oauth_...`) MCP-сервер проверяет до обработки запроса (`GET /api/v1/users/me/token/`, без лимита
@@ -118,17 +118,20 @@ workspace, с минимальным набором скоупов, лимито
 
 ### Скоупы
 
-| Скоуп            | Что разрешает                                                              |
-| ---------------- | -------------------------------------------------------------------------- |
-| `read`           | все GET-запросы                                                            |
-| `issues:write`   | создание и изменение задач, меток (labels), ссылок, вложений               |
-| `issues:delete`  | удаление задач (отдельно, по умолчанию не выдаётся)                        |
-| `comments:write` | комментарии                                                                |
-| `worklogs:write` | учёт времени (только свои записи)                                          |
-| `tags:write`     | теги workspace и теги задач (создание тегов — только для админа workspace) |
-| `cycles:write`   | циклы и задачи в циклах                                                    |
-| `modules:write`  | модули и задачи в модулях                                                  |
-| `intake:write`   | intake (triage — только для админа проекта)                                |
+| Скоуп             | Что разрешает                                                                       |
+| ----------------- | ----------------------------------------------------------------------------------- |
+| `read`            | все GET-запросы                                                                     |
+| `issues:write`    | создание и изменение задач, меток (labels), ссылок, вложений                        |
+| `issues:delete`   | удаление задач (отдельно, по умолчанию не выдаётся)                                 |
+| `comments:write`  | комментарии                                                                         |
+| `worklogs:write`  | учёт времени (только свои записи)                                                   |
+| `tags:write`      | теги workspace и теги задач (создание тегов — только для админа workspace)          |
+| `cycles:write`    | циклы и задачи в циклах                                                             |
+| `modules:write`   | модули и задачи в модулях                                                           |
+| `intake:write`    | intake (triage — только для админа проекта)                                         |
+| `user:settings`   | личные настройки профиля, Email/Telegram-уведомления и привязка Telegram            |
+| `workspace:admin` | настройки пространства, проектов, ролей участников и вебхуков                       |
+| `instance:admin`  | администрирование экземпляра, SMTP, Telegram-бота, MCP, пространств и пользователей |
 
 - Пустой список скоупов = старое поведение (полный доступ в пределах роли пользователя).
   Так работают все существующие токены.
@@ -238,27 +241,34 @@ curl -s https://plane.example.com/mcp \
 ## 3. Инструменты
 
 Задачу можно указывать ключом (`WEB-123`) или UUID (тогда нужен ещё `project`).
-Проект — UUID или идентификатор (`WEB`). Состояния, метки, теги, циклы и модули можно
-передавать по имени. Постраничные списки возвращают не больше 100 элементов за вызов и `next_cursor`.
-При разрешении имён сервер просматривает до 20 страниц; для больших наборов используйте UUID.
-Фильтры `list_work_items` и `list_intake` применяются к текущей странице.
+Проект — UUID или идентификатор (`WEB`). Состояния, метки, теги, циклы, модули и участников можно
+передавать по имени. Постраничные списки возвращают не больше 100 элементов за вызов и `next_cursor`;
+инструменты списков поддерживают `all: true` (до 10 страниц / 1000 элементов за один вызов).
+При разрешении имён сервер кэширует справочники на 30 секунд и просматривает до 20 страниц; для больших наборов используйте UUID.
+Фильтрация `list_work_items`, `list_module_work_items` и `list_cycle_work_items` выполняется на стороне сервера
+(поддерживаются `module`, `cycle`, `state`, `state_group`, `priority`, `assignee`, `label`, `tag`, `parent`, `search`, `has_comments`, даты).
+Список инструментов в `tools/list` фильтруется по скоупам токена и ролям пользователя (инструменты `workspace:admin` и `instance:admin` скрыты от токенов без соответствующих прав).
 
-| Группа     | Инструменты                                                                                   | Скоуп                 |
-| ---------- | --------------------------------------------------------------------------------------------- | --------------------- |
-| Контекст   | `whoami`, `list_workspaces`, `list_projects`, `get_project`, `list_members`, `list_states`, `list_labels`        | read                  |
-|            | `create_label`                                                                                | issues:write          |
-| Задачи     | `search_work_items`, `get_work_item`, `list_work_items`                                       | read                  |
-|            | `create_work_item`, `update_work_item`, `set_deadline`                                        | issues:write          |
-|            | `delete_work_item` (destructive, требует `confirm: true`)                                     | issues:delete         |
-| Обсуждение | `list_comments`, `search_comments`, `list_activity`                                         | read                  |
-|            | `add_comment` (с `reply_to_comment_id` — ответ в ветке), `update_comment`                     | comments:write        |
-|            | `add_link`                                                                                    | issues:write          |
-| Циклы      | `list_cycles` / `create_cycle`, `add_work_items_to_cycle`, `transfer_cycle_work_items`        | read / cycles:write   |
-| Модули     | `list_modules` / `add_work_items_to_module`                                                   | read / modules:write  |
-| Intake     | `list_intake` / `triage_intake`                                                               | read / intake:write   |
-| Теги       | `list_tags` / `create_tag`, `set_work_item_tags`                                              | read / tags:write     |
-| Лимиты     | `get_time_budget` (месячный лимит часов проекта или модуля и сколько уже использовано)        | read                  |
-| Время      | `list_worklogs`, `time_report` / `log_time`, `update_worklog`, `delete_worklog` (destructive) | read / worklogs:write |
+| Группа       | Инструменты                                                                                                                                                                                                                                                                                                                                                                                                                                             | Скоуп                  |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| Контекст     | `whoami`, `list_workspaces`, `list_projects`, `get_project`, `list_members`, `list_states`, `list_labels`                                                                                                                                                                                                                                                                                                                                               | read                   |
+|              | `create_label`                                                                                                                                                                                                                                                                                                                                                                                                                                          | issues:write           |
+| Задачи       | `search_work_items`, `get_work_item`, `list_work_items`                                                                                                                                                                                                                                                                                                                                                                                                 | read                   |
+|              | `create_work_item`, `update_work_item`, `bulk_update_work_items`, `set_deadline`                                                                                                                                                                                                                                                                                                                                                                        | issues:write           |
+|              | `delete_work_item` (destructive, требует `confirm: true`)                                                                                                                                                                                                                                                                                                                                                                                               | issues:delete          |
+| Обсуждение   | `list_comments`, `search_comments`, `list_activity`                                                                                                                                                                                                                                                                                                                                                                                                     | read                   |
+|              | `add_comment` (с `reply_to_comment_id` — ответ в ветке), `update_comment`                                                                                                                                                                                                                                                                                                                                                                               | comments:write         |
+|              | `add_link`                                                                                                                                                                                                                                                                                                                                                                                                                                              | issues:write           |
+| Циклы        | `list_cycles`, `list_cycle_work_items` / `create_cycle`, `add_work_items_to_cycle`, `remove_work_items_from_cycle`, `transfer_cycle_work_items`                                                                                                                                                                                                                                                                                                         | read / cycles:write    |
+| Модули       | `list_modules`, `list_module_work_items` / `create_module`, `update_module`, `add_work_items_to_module`, `remove_work_items_from_module`                                                                                                                                                                                                                                                                                                                | read / modules:write   |
+| Intake       | `list_intake` / `triage_intake`                                                                                                                                                                                                                                                                                                                                                                                                                         | read / intake:write    |
+| Теги         | `list_tags` / `create_tag`, `set_work_item_tags`                                                                                                                                                                                                                                                                                                                                                                                                        | read / tags:write      |
+| Лимиты       | `get_time_budget` (месячный лимит часов проекта или модуля и сколько уже использовано)                                                                                                                                                                                                                                                                                                                                                                  | read                   |
+| Время        | `list_worklogs`, `time_report` / `log_time`, `update_worklog`, `delete_worklog` (destructive)                                                                                                                                                                                                                                                                                                                                                           | read / worklogs:write  |
+| Профиль      | `get_my_settings`, `get_my_notifications`, `get_my_telegram`                                                                                                                                                                                                                                                                                                                                                                                            | read                   |
+|              | `update_my_settings`, `update_my_notifications`, `start_telegram_link`, `test_my_telegram`, `unlink_my_telegram`                                                                                                                                                                                                                                                                                                                                        | user:settings          |
+| Пространство | `get_workspace_settings` / `update_workspace_settings`, `update_project_settings`, `update_workspace_member_role`, `remove_workspace_member`, `list_workspace_webhooks`, `create_workspace_webhook`, `delete_workspace_webhook`                                                                                                                                                                                                                         | read / workspace:admin |
+| Экземпляр    | `get_instance_settings`, `update_instance_settings`, `get_smtp_settings`, `update_smtp_settings`, `send_test_smtp_email`, `get_telegram_settings`, `update_telegram_settings`, `verify_telegram_bot`, `manage_telegram_webhook`, `list_telegram_links`, `unlink_user_telegram`, `get_mcp_settings`, `update_mcp_settings`, `admin_list_workspaces`, `admin_manage_workspace`, `admin_manage_workspace_members`, `admin_list_users`, `admin_update_user` | instance:admin         |
 
 У инструментов есть аннотации `readOnlyHint` / `destructiveHint`, клиенты используют их для
 подтверждений.
@@ -280,6 +290,9 @@ curl -s https://plane.example.com/mcp \
 Добавлены для MCP, доступны и обычным интеграциям:
 
 - `GET /api/v1/workspaces/{slug}/comments/` и `GET /api/v1/workspaces/{slug}/projects/{project_id}/comments/` — поиск и выгрузка комментариев по пространству, проекту или списку задач (`issue_ids`, `author`, `search`, `created_after`, `created_before`, `order_by`).
+- `GET /api/v1/workspaces/{slug}/projects/{project_id}/work-items/` — расширенная серверная фильтрация (`module`, `cycle`, `state`, `state_group`, `priority`, `assignee`, `label`, `tag`, `parent`, `search`, `has_comments`, `created_after`, `created_before`, `updated_after`, `updated_before`, включая `none` для `assignee`/`module`/`cycle`/`parent`), а также поля `module_ids` и `cycle_id` в ответе.
+- `POST /api/v1/workspaces/{slug}/projects/{project_id}/work-items/bulk-update/` — атомарное массовое обновление до 500 задач по `issue_ids` или `filter` с поддержкой `dry_run` и `expected_count`.
+- `POST /api/v1/workspaces/{slug}/projects/{project_id}/modules/{module_id}/module-issues/bulk-remove/` и `POST .../cycles/{cycle_id}/cycle-issues/bulk-remove/` — массовое исключение задач из модуля или цикла (до 500 за вызов).
 - `GET|POST /api/v1/workspaces/{slug}/tags/`, `GET|PATCH|DELETE .../tags/{id}/`
 - `GET|PUT /api/v1/workspaces/{slug}/projects/{project_id}/work-items/{id}/tags/` — `{"tag_ids": [...]}`
 - `GET|POST .../work-items/{id}/worklogs/`, `PATCH|DELETE .../worklogs/{worklog_id}/` —
@@ -366,7 +379,7 @@ API управления: `GET|PATCH /api/instances/mcp/`, `GET /api/instances/m
 `license.0008_mcpsettings` и `license.0009_mcpsettings_allow_all_workspaces` (политика MCP), `0140_issueassignee_seen_at`
 (просмотр назначенных задач), `0141_project_clients` (клиенты проекта), `0142_oauth_server` (таблицы OAuth и источник токена `oauth`) и
 `license.0010_oauth_server` (переключатель OAuth, по умолчанию включён) добавляют только новые таблицы и поля, поэтому старая версия кода работает с
-ними во время бесшовной выкатки. Миграция `0134_merge_apitoken_scopes_revoke_admin_access` объединяет её с изменениями прав
+ними во время бесшовной выкатки. Миграция `license.0016_mcpsettings_backfill_default_scopes` добавляет `user:settings` и `workspace:admin` в `allowed_scopes` существующей политики MCP. Миграция `0134_merge_apitoken_scopes_revoke_admin_access` объединяет её с изменениями прав
 администраторов, а `0137_merge_mcp_and_client_updates` объединяет с миграциями роли Client,
 лимитов времени модулей и ответов на комментарии. Применяйте весь граф через `manage.py migrate`.
 

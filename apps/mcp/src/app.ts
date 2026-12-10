@@ -4,7 +4,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { GizmoApiClient, type FetchLike } from "./api-client";
 import { LookupCache } from "./context";
 import type { McpConfig } from "./env";
-import { bearerChallenge, isOAuthToken, TokenVerifier } from "./oauth";
+import { bearerChallenge, isOAuthToken, type TokenInfo, TokenVerifier } from "./oauth";
 import { createMcpServer, SERVER_NAME, SERVER_VERSION } from "./server";
 
 export interface AppOptions {
@@ -29,6 +29,16 @@ export function extractToken(req: Request): string | undefined {
   const apiKey = req.headers["x-api-key"];
   if (typeof apiKey === "string" && apiKey.trim()) return apiKey.trim();
   return undefined;
+}
+
+function isToolsListRequest(body: unknown): boolean {
+  if (!body || typeof body !== "object") return false;
+  if (Array.isArray(body)) {
+    return body.some(
+      (item) => item && typeof item === "object" && (item as { method?: unknown }).method === "tools/list"
+    );
+  }
+  return (body as { method?: unknown }).method === "tools/list";
 }
 
 /** Rejects browser requests from origins that are not explicitly allowed (DNS rebinding / CSRF protection). */
@@ -69,6 +79,9 @@ export function createApp({ config, fetch }: AppOptions): express.Express {
     // OAuth access tokens are short lived. A client only refreshes one after an HTTP 401 from this endpoint, so the
     // token is checked here instead of surfacing as a tool error. The same call tells which workspace it belongs to.
     let tokenWorkspace: string | undefined;
+    let tokenInfo: TokenInfo | undefined;
+    const workspaceHeader = req.headers["x-workspace-slug"];
+    const hasExplicitWorkspaceHeader = typeof workspaceHeader === "string" && workspaceHeader.trim().length > 0;
     if (isOAuthToken(token)) {
       const result = await verifier.verify(token);
       if (!result.ok) {
@@ -83,12 +96,21 @@ export function createApp({ config, fetch }: AppOptions): express.Express {
         }
         return;
       }
+      tokenInfo = result.info;
       // ChatGPT cannot send an X-Workspace-Slug header: a token bound to one workspace (or a user who has only one)
       // does not need to name it.
       tokenWorkspace =
         result.info.workspace ?? (result.info.workspaces.length === 1 ? result.info.workspaces[0] : undefined);
+    } else {
+      tokenInfo = verifier.getCached(token);
+      if (!tokenInfo && isToolsListRequest(req.body)) {
+        tokenInfo = await verifier.inspect(token);
+      }
+      if (tokenInfo) {
+        tokenWorkspace =
+          tokenInfo.workspace ?? (tokenInfo.workspaces.length === 1 ? tokenInfo.workspaces[0] : undefined);
+      }
     }
-    const workspaceHeader = req.headers["x-workspace-slug"];
     const api = new GizmoApiClient({
       baseUrl: config.apiBaseUrl,
       apiKey: token,
@@ -99,8 +121,9 @@ export function createApp({ config, fetch }: AppOptions): express.Express {
     const server = createMcpServer({
       api,
       config,
-      headerWorkspaceSlug: typeof workspaceHeader === "string" ? workspaceHeader : tokenWorkspace,
+      headerWorkspaceSlug: hasExplicitWorkspaceHeader ? workspaceHeader : tokenWorkspace,
       lookupCache,
+      tokenInfo,
     });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {

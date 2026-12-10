@@ -324,6 +324,10 @@ class IssueSerializer(BaseSerializer):
         comment_count = getattr(instance, "comment_count", None)
         if comment_count is not None:
             data["comment_count"] = comment_count
+        if hasattr(instance, "_active_module_issues"):
+            data["module_ids"] = [str(mi.module_id) for mi in instance._active_module_issues]
+        if hasattr(instance, "cycle_id"):
+            data["cycle_id"] = str(instance.cycle_id) if instance.cycle_id else None
 
         return data
 

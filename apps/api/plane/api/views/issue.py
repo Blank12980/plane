@@ -11,7 +11,7 @@ import re
 # Django imports
 from django.core.serializers.json import DjangoJSONEncoder
 from django.http import HttpResponseRedirect
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.db.models import (
     Case,
     CharField,
@@ -69,21 +69,29 @@ from plane.app.permissions import (
 from plane.bgtasks.issue_activities_task import issue_activity
 from plane.utils.project_access import projects_for_user, is_workspace_admin, has_project_role
 from plane.db.models import (
+    Cycle,
     Issue,
     IssueActivity,
     IssueAssignee,
     IssueLabel,
+    IssueTag,
     FileAsset,
     IssueComment,
     IssueLink,
     Label,
+    Module,
+    ModuleIssue,
     Project,
     ProjectMember,
     CycleIssue,
+    State,
     StateGroup,
     Workspace,
     WorkspaceMember,
+    WorkspaceTag,
 )
+from plane.utils.issue_dates import validate_issue_dates
+from plane.utils.time_budget import check_linked_module_time_budgets
 from plane.settings.storage import S3Storage
 from plane.bgtasks.storage_metadata_task import get_asset_object_metadata
 from .base import BaseAPIView
@@ -234,48 +242,219 @@ def _apply_comment_filters(queryset, request):
     return queryset
 
 
+def _get_param(source, key):
+    if hasattr(source, "GET"):
+        return source.GET.get(key)
+    if isinstance(source, dict):
+        val = source.get(key)
+        if isinstance(val, list):
+            return ",".join(str(v) for v in val if v is not None)
+        return val
+    return None
+
+
+def _prefetch_active_modules():
+    return Prefetch(
+        "issue_module",
+        queryset=ModuleIssue.objects.filter(deleted_at__isnull=True).only("id", "issue_id", "module_id"),
+        to_attr="_active_module_issues",
+    )
+
+
+ALLOWED_ISSUE_ORDER_FIELDS = {
+    "created_at",
+    "-created_at",
+    "updated_at",
+    "-updated_at",
+    "sequence_id",
+    "-sequence_id",
+    "name",
+    "-name",
+    "start_date",
+    "-start_date",
+    "target_date",
+    "-target_date",
+    "deadline_at",
+    "-deadline_at",
+    "sort_order",
+    "-sort_order",
+}
+
+
+def _apply_issue_ordering(queryset, order_by_param):
+    priority_order = ["urgent", "high", "medium", "low", "none"]
+    state_order = ["backlog", "unstarted", "started", "completed", "cancelled"]
+    order_by = (order_by_param or "-created_at").strip()
+
+    if order_by in ("priority", "-priority"):
+        ordered = priority_order if order_by == "priority" else priority_order[::-1]
+        return queryset.annotate(
+            priority_order=Case(
+                *[When(priority=p, then=Value(i)) for i, p in enumerate(ordered)],
+                output_field=CharField(),
+            )
+        ).order_by("priority_order")
+
+    if order_by in ("state__name", "state__group", "-state__name", "-state__group"):
+        ordered = state_order if order_by in ("state__name", "state__group") else state_order[::-1]
+        return queryset.annotate(
+            state_order=Case(
+                *[When(state__group=state_group, then=Value(i)) for i, state_group in enumerate(ordered)],
+                default=Value(len(ordered)),
+                output_field=CharField(),
+            )
+        ).order_by("state_order")
+
+    if order_by in ("labels__name", "-labels__name", "assignees__first_name", "-assignees__first_name"):
+        return queryset.annotate(
+            max_values=Max(order_by[1:] if order_by.startswith("-") else order_by)
+        ).order_by("-max_values" if order_by.startswith("-") else "max_values")
+
+    if order_by in ALLOWED_ISSUE_ORDER_FIELDS:
+        return queryset.order_by(order_by)
+
+    raise ParseError(detail=f"Invalid order_by value: {order_by}")
+
+
 def _apply_issue_filters(queryset, request):
     filtered = False
-    state_param = request.GET.get("state")
+    state_param = _get_param(request, "state")
     if state_param:
         state_ids = _parse_uuid_list(state_param, "state", max_items=50)
         if state_ids:
             queryset = queryset.filter(state_id__in=state_ids)
             filtered = True
 
-    state_group_param = request.GET.get("state_group")
+    state_group_param = _get_param(request, "state_group")
     if state_group_param:
-        groups = [item.strip() for item in state_group_param.split(",") if item.strip()]
+        groups = [item.strip() for item in str(state_group_param).split(",") if item.strip()]
         if groups:
             queryset = queryset.filter(state__group__in=groups)
             filtered = True
 
-    priority_param = request.GET.get("priority")
+    priority_param = _get_param(request, "priority")
     if priority_param:
-        priorities = [item.strip() for item in priority_param.split(",") if item.strip()]
+        priorities = [item.strip() for item in str(priority_param).split(",") if item.strip()]
         if priorities:
             queryset = queryset.filter(priority__in=priorities)
             filtered = True
 
-    assignee_param = request.GET.get("assignee")
+    assignee_param = _get_param(request, "assignee")
     if assignee_param:
-        assignee_ids = _parse_uuid_list(assignee_param, "assignee", max_items=50)
-        if assignee_ids:
+        raw_assignee = str(assignee_param).strip()
+        if raw_assignee.lower() == "none":
             queryset = queryset.filter(
-                Exists(IssueAssignee.objects.filter(issue_id=OuterRef("id"), assignee_id__in=assignee_ids))
+                ~Exists(IssueAssignee.objects.filter(issue_id=OuterRef("id"), deleted_at__isnull=True))
             )
             filtered = True
+        else:
+            assignee_ids = _parse_uuid_list(raw_assignee, "assignee", max_items=50)
+            if assignee_ids:
+                queryset = queryset.filter(
+                    Exists(
+                        IssueAssignee.objects.filter(
+                            issue_id=OuterRef("id"), assignee_id__in=assignee_ids, deleted_at__isnull=True
+                        )
+                    )
+                )
+                filtered = True
 
-    label_param = request.GET.get("label")
+    label_param = _get_param(request, "label")
     if label_param:
         label_ids = _parse_uuid_list(label_param, "label", max_items=50)
         if label_ids:
             queryset = queryset.filter(
-                Exists(IssueLabel.objects.filter(issue_id=OuterRef("id"), label_id__in=label_ids))
+                Exists(
+                    IssueLabel.objects.filter(
+                        issue_id=OuterRef("id"), label_id__in=label_ids, deleted_at__isnull=True
+                    )
+                )
             )
             filtered = True
 
-    has_comments = (request.GET.get("has_comments") or "").strip().lower()
+    module_param = _get_param(request, "module")
+    if module_param:
+        raw_module = str(module_param).strip()
+        if raw_module.lower() == "none":
+            queryset = queryset.filter(
+                ~Exists(ModuleIssue.objects.filter(issue_id=OuterRef("id"), deleted_at__isnull=True))
+            )
+            filtered = True
+        else:
+            module_ids = _parse_uuid_list(raw_module, "module", max_items=50)
+            if module_ids:
+                queryset = queryset.filter(
+                    Exists(
+                        ModuleIssue.objects.filter(
+                            issue_id=OuterRef("id"), module_id__in=module_ids, deleted_at__isnull=True
+                        )
+                    )
+                )
+                filtered = True
+
+    cycle_param = _get_param(request, "cycle")
+    if cycle_param:
+        raw_cycle = str(cycle_param).strip()
+        if raw_cycle.lower() == "none":
+            queryset = queryset.filter(
+                ~Exists(CycleIssue.objects.filter(issue_id=OuterRef("id"), deleted_at__isnull=True))
+            )
+            filtered = True
+        else:
+            cycle_ids = _parse_uuid_list(raw_cycle, "cycle", max_items=50)
+            if cycle_ids:
+                queryset = queryset.filter(
+                    Exists(
+                        CycleIssue.objects.filter(
+                            issue_id=OuterRef("id"), cycle_id__in=cycle_ids, deleted_at__isnull=True
+                        )
+                    )
+                )
+                filtered = True
+
+    tag_param = _get_param(request, "tag")
+    if tag_param:
+        tag_ids = _parse_uuid_list(tag_param, "tag", max_items=50)
+        if tag_ids:
+            queryset = queryset.filter(
+                Exists(
+                    IssueTag.objects.filter(
+                        issue_id=OuterRef("id"), tag_id__in=tag_ids, deleted_at__isnull=True
+                    )
+                )
+            )
+            filtered = True
+
+    parent_param = _get_param(request, "parent")
+    if parent_param:
+        raw_parent = str(parent_param).strip()
+        if raw_parent.lower() == "none":
+            queryset = queryset.filter(parent__isnull=True)
+            filtered = True
+        else:
+            parent_ids = _parse_uuid_list(raw_parent, "parent", max_items=50)
+            if parent_ids:
+                queryset = queryset.filter(parent_id__in=parent_ids)
+                filtered = True
+
+    search_param = _get_param(request, "search")
+    if search_param is not None and str(search_param).strip():
+        search = str(search_param).strip()
+        search_q = Q(name__icontains=search)
+        if search.isdigit():
+            search_q |= Q(sequence_id=int(search))
+        else:
+            key_match = re.match(r"^[A-Za-z0-9]{1,12}-(\d+)$", search)
+            if key_match:
+                search_q |= Q(sequence_id=int(key_match.group(1)))
+        queryset = queryset.filter(search_q)
+        filtered = True
+
+    raw_has_comments = _get_param(request, "has_comments")
+    if isinstance(raw_has_comments, bool):
+        has_comments = "true" if raw_has_comments else "false"
+    else:
+        has_comments = (str(raw_has_comments) if raw_has_comments is not None else "").strip().lower()
     if has_comments in ("true", "1", "yes"):
         queryset = queryset.filter(
             Exists(IssueComment.objects.filter(issue_id=OuterRef("id"), deleted_at__isnull=True))
@@ -287,14 +466,24 @@ def _apply_issue_filters(queryset, request):
         )
         filtered = True
 
-    created_after = _parse_iso_datetime(request.GET.get("created_after"), "created_after")
+    created_after = _parse_iso_datetime(_get_param(request, "created_after"), "created_after")
     if created_after is not None:
         queryset = queryset.filter(created_at__gte=created_after)
         filtered = True
 
-    updated_after = _parse_iso_datetime(request.GET.get("updated_after"), "updated_after")
+    created_before = _parse_iso_datetime(_get_param(request, "created_before"), "created_before", end_of_day=True)
+    if created_before is not None:
+        queryset = queryset.filter(created_at__lte=created_before)
+        filtered = True
+
+    updated_after = _parse_iso_datetime(_get_param(request, "updated_after"), "updated_after")
     if updated_after is not None:
         queryset = queryset.filter(updated_at__gte=updated_after)
+        filtered = True
+
+    updated_before = _parse_iso_datetime(_get_param(request, "updated_before"), "updated_before", end_of_day=True)
+    if updated_before is not None:
+        queryset = queryset.filter(updated_at__lte=updated_before)
         filtered = True
 
     return queryset, filtered
@@ -392,11 +581,17 @@ class WorkspaceIssueAPIEndpoint(BaseAPIView):
                     .values("count")
                 )
                 .annotate(
+                    cycle_id=Subquery(
+                        CycleIssue.objects.filter(issue=OuterRef("id"), deleted_at__isnull=True).values("cycle_id")[:1]
+                    )
+                )
+                .annotate(
                     comment_count=IssueComment.objects.filter(issue=OuterRef("id"), deleted_at__isnull=True)
                     .order_by()
                     .annotate(count=Func(F("id"), function="Count"))
                     .values("count")
                 )
+                .prefetch_related(_prefetch_active_modules())
                 .get(
                     workspace__slug=slug,
                     project__identifier=project_identifier,
@@ -485,10 +680,6 @@ class IssueListCreateAPIEndpoint(BaseAPIView):
                 status=status.HTTP_200_OK,
             )
 
-        # Custom ordering for priority and state
-        priority_order = ["urgent", "high", "medium", "low", "none"]
-        state_order = ["backlog", "unstarted", "started", "completed", "cancelled"]
-
         order_by_param = request.GET.get("order_by", "-created_at")
 
         issue_queryset = (
@@ -519,6 +710,7 @@ class IssueListCreateAPIEndpoint(BaseAPIView):
                 .annotate(count=Func(F("id"), function="Count"))
                 .values("count")
             )
+            .prefetch_related(_prefetch_active_modules())
         )
 
         issue_queryset, is_filtered = _apply_issue_filters(issue_queryset, request)
@@ -526,43 +718,7 @@ class IssueListCreateAPIEndpoint(BaseAPIView):
             None if is_filtered else Issue.issue_objects.filter(project_id=project_id, workspace__slug=slug)
         )
 
-        # Priority Ordering
-        if order_by_param == "priority" or order_by_param == "-priority":
-            priority_order = priority_order if order_by_param == "priority" else priority_order[::-1]
-            issue_queryset = issue_queryset.annotate(
-                priority_order=Case(
-                    *[When(priority=p, then=Value(i)) for i, p in enumerate(priority_order)],
-                    output_field=CharField(),
-                )
-            ).order_by("priority_order")
-
-        # State Ordering
-        elif order_by_param in [
-            "state__name",
-            "state__group",
-            "-state__name",
-            "-state__group",
-        ]:
-            state_order = state_order if order_by_param in ["state__name", "state__group"] else state_order[::-1]
-            issue_queryset = issue_queryset.annotate(
-                state_order=Case(
-                    *[When(state__group=state_group, then=Value(i)) for i, state_group in enumerate(state_order)],
-                    default=Value(len(state_order)),
-                    output_field=CharField(),
-                )
-            ).order_by("state_order")
-        # assignee and label ordering
-        elif order_by_param in [
-            "labels__name",
-            "-labels__name",
-            "assignees__first_name",
-            "-assignees__first_name",
-        ]:
-            issue_queryset = issue_queryset.annotate(
-                max_values=Max(order_by_param[1::] if order_by_param.startswith("-") else order_by_param)
-            ).order_by("-max_values" if order_by_param.startswith("-") else "max_values")
-        else:
-            issue_queryset = issue_queryset.order_by(order_by_param)
+        issue_queryset = _apply_issue_ordering(issue_queryset, order_by_param)
 
         return self.paginate(
             request=request,
@@ -731,11 +887,17 @@ class IssueDetailAPIEndpoint(BaseAPIView):
                 .values("count")
             )
             .annotate(
+                cycle_id=Subquery(
+                    CycleIssue.objects.filter(issue=OuterRef("id"), deleted_at__isnull=True).values("cycle_id")[:1]
+                )
+            )
+            .annotate(
                 comment_count=IssueComment.objects.filter(issue=OuterRef("id"), deleted_at__isnull=True)
                 .order_by()
                 .annotate(count=Func(F("id"), function="Count"))
                 .values("count")
             )
+            .prefetch_related(_prefetch_active_modules())
             .get(workspace__slug=slug, project_id=project_id, pk=pk)
         )
         return Response(
@@ -1033,6 +1195,943 @@ class IssueDetailAPIEndpoint(BaseAPIView):
             epoch=int(timezone.now().timestamp()),
         )
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+MAX_BULK_UPDATE_ISSUES = 500
+BULK_UPDATE_ALLOWED_FIELDS = frozenset(
+    {
+        "state",
+        "priority",
+        "assignees",
+        "add_assignees",
+        "remove_assignees",
+        "labels",
+        "add_labels",
+        "remove_labels",
+        "tag_ids",
+        "add_tag_ids",
+        "remove_tag_ids",
+        "add_module_ids",
+        "remove_module_ids",
+        "cycle_id",
+        "start_date",
+        "target_date",
+        "deadline_at",
+        "parent",
+    }
+)
+BULK_FILTER_ALLOWED_FIELDS = frozenset(
+    {
+        "module",
+        "cycle",
+        "state",
+        "state_group",
+        "priority",
+        "assignee",
+        "label",
+        "tag",
+        "parent",
+        "search",
+        "has_comments",
+        "created_after",
+        "created_before",
+        "updated_after",
+        "updated_before",
+    }
+)
+ALLOWED_PRIORITIES = frozenset({"urgent", "high", "medium", "low", "none"})
+
+
+class IssueBulkUpdateAPIEndpoint(BaseAPIView):
+    """Safely bulk-update up to 500 work items in one project by explicit IDs or server-side filter."""
+
+    model = Issue
+    permission_classes = [ProjectEntityPermission]
+    token_scopes = {"POST": "issues:write"}
+
+    @staticmethod
+    def _parse_uuid_set(raw_value, field_name, *, max_items=100):
+        if not isinstance(raw_value, list):
+            raise ParseError(detail=f"{field_name} must be a list of UUIDs.")
+        if len(raw_value) > max_items:
+            raise ParseError(detail=f"Too many {field_name} values (max {max_items}).")
+        out = []
+        for item in raw_value:
+            try:
+                out.append(str(uuid.UUID(str(item))))
+            except (ValueError, TypeError):
+                raise ParseError(detail=f"Invalid UUID in {field_name}.")
+        return list(dict.fromkeys(out))
+
+    @staticmethod
+    def _parse_optional_uuid(raw_value, field_name):
+        if raw_value is None:
+            return None
+        try:
+            return str(uuid.UUID(str(raw_value)))
+        except (ValueError, TypeError):
+            raise ParseError(detail=f"Invalid UUID for {field_name}.")
+
+    @staticmethod
+    def _parse_optional_date(raw_value, field_name):
+        if raw_value is None:
+            return None
+        if not isinstance(raw_value, str) or not raw_value.strip():
+            raise ParseError(detail=f"Invalid {field_name}. Expected YYYY-MM-DD or null.")
+        parsed = parse_date(raw_value.strip())
+        if parsed is None:
+            raise ParseError(detail=f"Invalid {field_name}. Expected YYYY-MM-DD or null.")
+        return parsed
+
+    @staticmethod
+    def _parse_optional_datetime(raw_value, field_name):
+        if raw_value is None:
+            return None
+        if not isinstance(raw_value, str) or not raw_value.strip():
+            raise ParseError(detail=f"Invalid {field_name}. Expected ISO-8601 datetime or null.")
+        parsed = parse_datetime(raw_value.strip())
+        if parsed is None:
+            raise ParseError(detail=f"Invalid {field_name}. Expected ISO-8601 datetime or null.")
+        if timezone.is_naive(parsed):
+            parsed = timezone.make_aware(parsed, timezone.get_current_timezone())
+        return parsed
+
+    def post(self, request, slug, project_id):
+        if not isinstance(request.data, dict):
+            return Response({"error": "JSON object expected."}, status=status.HTTP_400_BAD_REQUEST)
+
+        project = Project.objects.filter(pk=project_id, workspace__slug=slug).first()
+        if project is None:
+            return Response({"error": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        updates = request.data.get("updates")
+        if not isinstance(updates, dict) or not updates:
+            return Response({"error": "updates must be a non-empty JSON object."}, status=status.HTTP_400_BAD_REQUEST)
+
+        unknown_updates = sorted(set(updates.keys()) - BULK_UPDATE_ALLOWED_FIELDS)
+        if unknown_updates:
+            return Response(
+                {"error": f"Unsupported update fields: {', '.join(unknown_updates)}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        for replace_key, add_key, remove_key in (
+            ("assignees", "add_assignees", "remove_assignees"),
+            ("labels", "add_labels", "remove_labels"),
+            ("tag_ids", "add_tag_ids", "remove_tag_ids"),
+        ):
+            if replace_key in updates and (add_key in updates or remove_key in updates):
+                return Response(
+                    {"error": f"Cannot combine '{replace_key}' with '{add_key}' or '{remove_key}'."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        # Defense-in-depth secondary token scope checks
+        api_token = getattr(request, "api_token", None)
+        if api_token is not None and api_token.scopes:
+            for keys, scope in (
+                (("tag_ids", "add_tag_ids", "remove_tag_ids"), "tags:write"),
+                (("add_module_ids", "remove_module_ids"), "modules:write"),
+                (("cycle_id",), "cycles:write"),
+            ):
+                if any(k in updates for k in keys) and not api_token.has_scope(scope):
+                    return Response(
+                        {"detail": f"This API token is missing the '{scope}' scope."},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
+        has_issue_ids = "issue_ids" in request.data and request.data["issue_ids"] is not None
+        has_filter = "filter" in request.data and request.data["filter"] is not None
+        if has_issue_ids == has_filter:
+            return Response(
+                {"error": "Provide exactly one of 'issue_ids' or 'filter'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        dry_run = bool(request.data.get("dry_run", False))
+        expected_count = request.data.get("expected_count")
+        if expected_count is not None:
+            if not isinstance(expected_count, int) or isinstance(expected_count, bool) or expected_count < 0:
+                return Response(
+                    {"error": "expected_count must be a non-negative integer."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        requested_issue_ids = None
+        filter_dict = None
+        if has_issue_ids:
+            raw_ids = request.data["issue_ids"]
+            if not isinstance(raw_ids, list) or not raw_ids:
+                return Response({"error": "issue_ids must be a non-empty list."}, status=status.HTTP_400_BAD_REQUEST)
+            requested_issue_ids = self._parse_uuid_set(raw_ids, "issue_ids", max_items=MAX_BULK_UPDATE_ISSUES)
+        else:
+            raw_filter = request.data["filter"]
+            if not isinstance(raw_filter, dict):
+                return Response({"error": "filter must be a JSON object."}, status=status.HTTP_400_BAD_REQUEST)
+            unknown_filters = sorted(set(raw_filter.keys()) - BULK_FILTER_ALLOWED_FIELDS)
+            if unknown_filters:
+                return Response(
+                    {"error": f"Unsupported filter fields: {', '.join(unknown_filters)}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            non_empty = {
+                k: v
+                for k, v in raw_filter.items()
+                if v is not None and v != "" and (not isinstance(v, list) or len(v) > 0)
+            }
+            if not non_empty:
+                return Response(
+                    {"error": "filter must include at least one non-empty selector."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            filter_dict = non_empty
+
+        # Validate update values upfront (zero N+1)
+        target_state = None
+        if "state" in updates:
+            state_id = self._parse_optional_uuid(updates["state"], "state")
+            if state_id is None:
+                return Response({"error": "state cannot be null."}, status=status.HTTP_400_BAD_REQUEST)
+            target_state = State.objects.filter(project_id=project_id, pk=state_id).first()
+            if target_state is None:
+                return Response({"error": "State does not belong to this project."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if "priority" in updates and updates["priority"] not in ALLOWED_PRIORITIES:
+            return Response(
+                {"error": f"Invalid priority. Allowed: {', '.join(sorted(ALLOWED_PRIORITIES))}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        assignees_replace = (
+            self._parse_uuid_set(updates["assignees"], "assignees", max_items=50) if "assignees" in updates else None
+        )
+        assignees_add = (
+            self._parse_uuid_set(updates["add_assignees"], "add_assignees", max_items=50)
+            if "add_assignees" in updates
+            else None
+        )
+        assignees_remove = (
+            self._parse_uuid_set(updates["remove_assignees"], "remove_assignees", max_items=50)
+            if "remove_assignees" in updates
+            else None
+        )
+        member_ids_to_check = set(assignees_replace or []) | set(assignees_add or [])
+        if member_ids_to_check:
+            valid_members = {
+                str(uid)
+                for uid in ProjectMember.objects.filter(
+                    project_id=project_id, is_active=True, role__gte=15, member_id__in=member_ids_to_check
+                ).values_list("member_id", flat=True)
+            }
+            invalid_members = sorted(member_ids_to_check - valid_members)
+            if invalid_members:
+                return Response(
+                    {"error": f"Invalid or non-member assignees for this project: {', '.join(invalid_members)}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        labels_replace = (
+            self._parse_uuid_set(updates["labels"], "labels", max_items=50) if "labels" in updates else None
+        )
+        labels_add = (
+            self._parse_uuid_set(updates["add_labels"], "add_labels", max_items=50)
+            if "add_labels" in updates
+            else None
+        )
+        labels_remove = (
+            self._parse_uuid_set(updates["remove_labels"], "remove_labels", max_items=50)
+            if "remove_labels" in updates
+            else None
+        )
+        label_ids_to_check = set(labels_replace or []) | set(labels_add or [])
+        if label_ids_to_check:
+            valid_labels = {
+                str(lid)
+                for lid in Label.objects.filter(project_id=project_id, id__in=label_ids_to_check).values_list(
+                    "id", flat=True
+                )
+            }
+            invalid_labels = sorted(label_ids_to_check - valid_labels)
+            if invalid_labels:
+                return Response(
+                    {"error": f"Labels do not belong to this project: {', '.join(invalid_labels)}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        tags_replace = (
+            self._parse_uuid_set(updates["tag_ids"], "tag_ids", max_items=50) if "tag_ids" in updates else None
+        )
+        tags_add = (
+            self._parse_uuid_set(updates["add_tag_ids"], "add_tag_ids", max_items=50)
+            if "add_tag_ids" in updates
+            else None
+        )
+        tags_remove = (
+            self._parse_uuid_set(updates["remove_tag_ids"], "remove_tag_ids", max_items=50)
+            if "remove_tag_ids" in updates
+            else None
+        )
+        tag_ids_to_check = set(tags_replace or []) | set(tags_add or [])
+        if tag_ids_to_check:
+            valid_tags = {
+                str(tid)
+                for tid in WorkspaceTag.objects.filter(
+                    workspace_id=project.workspace_id, pk__in=tag_ids_to_check
+                ).values_list("pk", flat=True)
+            }
+            invalid_tags = sorted(tag_ids_to_check - valid_tags)
+            if invalid_tags:
+                return Response(
+                    {"error": f"Tags do not belong to this workspace: {', '.join(invalid_tags)}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        modules_add = (
+            self._parse_uuid_set(updates["add_module_ids"], "add_module_ids", max_items=50)
+            if "add_module_ids" in updates
+            else None
+        )
+        modules_remove = (
+            self._parse_uuid_set(updates["remove_module_ids"], "remove_module_ids", max_items=50)
+            if "remove_module_ids" in updates
+            else None
+        )
+        module_ids_to_check = set(modules_add or []) | set(modules_remove or [])
+        if module_ids_to_check:
+            valid_modules = {
+                str(mid)
+                for mid in Module.objects.filter(
+                    project_id=project_id,
+                    workspace_id=project.workspace_id,
+                    archived_at__isnull=True,
+                    pk__in=module_ids_to_check,
+                ).values_list("pk", flat=True)
+            }
+            invalid_modules = sorted(module_ids_to_check - valid_modules)
+            if invalid_modules:
+                return Response(
+                    {"error": f"Modules not found or archived in this project: {', '.join(invalid_modules)}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        has_cycle_update = "cycle_id" in updates
+        target_cycle = None
+        target_cycle_id = None
+        if has_cycle_update:
+            target_cycle_id = self._parse_optional_uuid(updates["cycle_id"], "cycle_id")
+            if target_cycle_id is not None:
+                target_cycle = Cycle.objects.filter(
+                    project_id=project_id,
+                    workspace_id=project.workspace_id,
+                    archived_at__isnull=True,
+                    pk=target_cycle_id,
+                ).first()
+                if target_cycle is None:
+                    return Response(
+                        {"error": "Cycle not found or archived in this project."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if target_cycle.end_date is not None and target_cycle.end_date < timezone.now():
+                    return Response(
+                        {"error": "The target cycle has already been completed."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+        has_parent_update = "parent" in updates
+        target_parent_id = None
+        if has_parent_update:
+            target_parent_id = self._parse_optional_uuid(updates["parent"], "parent")
+            if target_parent_id is not None and not Issue.issue_objects.filter(
+                project_id=project_id, workspace_id=project.workspace_id, pk=target_parent_id
+            ).exists():
+                return Response(
+                    {"error": "Parent work item does not belong to this project."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        has_start_date = "start_date" in updates
+        has_target_date = "target_date" in updates
+        has_deadline_at = "deadline_at" in updates
+        parsed_start_date = self._parse_optional_date(updates["start_date"], "start_date") if has_start_date else None
+        parsed_target_date = (
+            self._parse_optional_date(updates["target_date"], "target_date") if has_target_date else None
+        )
+        parsed_deadline_at = (
+            self._parse_optional_datetime(updates["deadline_at"], "deadline_at") if has_deadline_at else None
+        )
+
+        # Resolve target issues
+        base_qs = Issue.issue_objects.filter(workspace__slug=slug, project_id=project_id)
+        not_found_ids = []
+        if requested_issue_ids is not None:
+            issues = list(base_qs.filter(pk__in=requested_issue_ids).order_by("sequence_id"))
+            found_set = {str(issue.id) for issue in issues}
+            not_found_ids = [iid for iid in requested_issue_ids if iid not in found_set]
+        else:
+            filtered_qs, _ = _apply_issue_filters(base_qs, filter_dict)
+            total_matched = filtered_qs.count()
+            if total_matched > MAX_BULK_UPDATE_ISSUES:
+                return Response(
+                    {
+                        "error": (
+                            f"Filter matched {total_matched} work items, which exceeds the per-call limit of "
+                            f"{MAX_BULK_UPDATE_ISSUES}. Narrow your filter or batch explicit issue_ids."
+                        ),
+                        "matched_count": total_matched,
+                        "limit": MAX_BULK_UPDATE_ISSUES,
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            issues = list(filtered_qs.order_by("sequence_id"))
+
+        matched_ids = [issue.id for issue in issues]
+        if has_parent_update and target_parent_id is not None and any(str(i.id) == target_parent_id for i in issues):
+            return Response(
+                {"error": "A work item cannot be its own parent."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if expected_count is not None and len(issues) != expected_count:
+            return Response(
+                {
+                    "error": (
+                        f"Matched count mismatch: expected {expected_count}, "
+                        f"matched {len(issues)} (no items were updated)."
+                    ),
+                    "expected_count": expected_count,
+                    "matched_count": len(issues),
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        # Validate date consistency across every matched issue before touching anything
+        per_issue_dates = {}
+        if has_start_date or has_target_date or has_deadline_at:
+            date_errors = []
+            for issue in issues:
+                date_payload = {}
+                if has_start_date:
+                    date_payload["start_date"] = parsed_start_date
+                if has_target_date:
+                    date_payload["target_date"] = parsed_target_date
+                if has_deadline_at:
+                    date_payload["deadline_at"] = parsed_deadline_at
+                try:
+                    per_issue_dates[issue.id] = validate_issue_dates(date_payload, issue)
+                except Exception as exc:
+                    date_errors.append(f"{project.identifier}-{issue.sequence_id}: {exc}")
+            if date_errors:
+                return Response(
+                    {"error": f"Date validation failed: {'; '.join(date_errors[:10])}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        if dry_run:
+            assignee_map: dict[str, list[str]] = {}
+            label_map: dict[str, list[str]] = {}
+            if issues:
+                for iid, aid in IssueAssignee.objects.filter(
+                    issue_id__in=matched_ids, deleted_at__isnull=True
+                ).values_list("issue_id", "assignee_id"):
+                    assignee_map.setdefault(str(iid), []).append(str(aid))
+                for iid, lid in IssueLabel.objects.filter(
+                    issue_id__in=matched_ids, deleted_at__isnull=True
+                ).values_list("issue_id", "label_id"):
+                    label_map.setdefault(str(iid), []).append(str(lid))
+            preview = [
+                {
+                    "id": str(issue.id),
+                    "key": f"{project.identifier}-{issue.sequence_id}",
+                    "name": issue.name,
+                    "state": str(issue.state_id) if issue.state_id else None,
+                    "priority": issue.priority,
+                    "assignees": assignee_map.get(str(issue.id), []),
+                    "labels": label_map.get(str(issue.id), []),
+                }
+                for issue in issues[:25]
+            ]
+            return Response(
+                {
+                    "dry_run": True,
+                    "matched_count": len(issues),
+                    "not_found_ids": not_found_ids,
+                    "preview": preview,
+                    "updates_keys": sorted(updates.keys()),
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        if not issues:
+            return Response(
+                {
+                    "dry_run": False,
+                    "matched_count": 0,
+                    "updated_count": 0,
+                    "not_found_ids": not_found_ids,
+                    "updated_ids": [],
+                    "updated_keys": [],
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        # Snapshot pre-update state for activity tracking
+        old_assignees_by_issue: dict[uuid.UUID, list[str]] = {}
+        old_labels_by_issue: dict[uuid.UUID, list[str]] = {}
+        for iid, aid in IssueAssignee.objects.filter(issue_id__in=matched_ids, deleted_at__isnull=True).values_list(
+            "issue_id", "assignee_id"
+        ):
+            old_assignees_by_issue.setdefault(iid, []).append(str(aid))
+        for iid, lid in IssueLabel.objects.filter(issue_id__in=matched_ids, deleted_at__isnull=True).values_list(
+            "issue_id", "label_id"
+        ):
+            old_labels_by_issue.setdefault(iid, []).append(str(lid))
+
+        snapshots = {
+            issue.id: {
+                "state": str(issue.state_id) if issue.state_id else None,
+                "priority": issue.priority,
+                "start_date": str(issue.start_date) if issue.start_date else None,
+                "target_date": str(issue.target_date) if issue.target_date else None,
+                "deadline_at": issue.deadline_at.isoformat() if issue.deadline_at else None,
+                "parent": str(issue.parent_id) if issue.parent_id else None,
+                "assignees": old_assignees_by_issue.get(issue.id, []),
+                "labels": old_labels_by_issue.get(issue.id, []),
+            }
+            for issue in issues
+        }
+
+        now = timezone.now()
+        epoch = int(now.timestamp())
+        scalar_fields = {"updated_at", "updated_by_id"}
+        if target_state is not None:
+            scalar_fields.update({"state_id", "completed_at"})
+        if "priority" in updates:
+            scalar_fields.add("priority")
+        if has_parent_update:
+            scalar_fields.add("parent_id")
+        if has_start_date or has_target_date or has_deadline_at:
+            scalar_fields.update({"start_date", "target_date", "deadline_at"})
+
+        module_adds_created: list[tuple[str, str]] = []
+        module_removes_done: list[tuple[str, str]] = []
+        removed_module_names: dict[str, str] = {}
+        cycle_created_records: list[CycleIssue] = []
+        cycle_updated_activity: list[dict[str, str]] = []
+        cycle_deleted_entries: list[tuple[str, str, list[str]]] = []
+
+        with transaction.atomic():
+            for issue in issues:
+                issue.updated_at = now
+                issue.updated_by_id = request.user.id
+                if target_state is not None:
+                    issue.state_id = target_state.id
+                    issue.completed_at = now if target_state.group == "completed" else None
+                if "priority" in updates:
+                    issue.priority = updates["priority"]
+                if has_parent_update:
+                    issue.parent_id = target_parent_id
+                if issue.id in per_issue_dates:
+                    dp = per_issue_dates[issue.id]
+                    if "start_date" in dp:
+                        issue.start_date = dp["start_date"]
+                    if "target_date" in dp:
+                        issue.target_date = dp["target_date"]
+                    if "deadline_at" in dp:
+                        issue.deadline_at = dp["deadline_at"]
+
+            Issue.objects.bulk_update(issues, sorted(scalar_fields), batch_size=100)
+
+            # Assignees
+            new_assignees_by_issue: dict[uuid.UUID, list[str]] = {}
+            if assignees_replace is not None:
+                target_set = set(assignees_replace)
+                IssueAssignee.objects.filter(issue_id__in=matched_ids).exclude(assignee_id__in=target_set).delete()
+                existing_pairs = {
+                    (iid, str(aid))
+                    for iid, aid in IssueAssignee.objects.filter(
+                        issue_id__in=matched_ids, assignee_id__in=target_set, deleted_at__isnull=True
+                    ).values_list("issue_id", "assignee_id")
+                }
+                to_create = [
+                    IssueAssignee(
+                        assignee_id=aid,
+                        issue_id=issue.id,
+                        project_id=project_id,
+                        workspace_id=project.workspace_id,
+                        created_by_id=issue.created_by_id or request.user.id,
+                        updated_by_id=request.user.id,
+                    )
+                    for issue in issues
+                    for aid in assignees_replace
+                    if (issue.id, aid) not in existing_pairs
+                ]
+                if to_create:
+                    IssueAssignee.objects.bulk_create(to_create, batch_size=100, ignore_conflicts=True)
+                for issue in issues:
+                    new_assignees_by_issue[issue.id] = list(assignees_replace)
+            elif assignees_add is not None or assignees_remove is not None:
+                if assignees_remove:
+                    IssueAssignee.objects.filter(issue_id__in=matched_ids, assignee_id__in=assignees_remove).delete()
+                if assignees_add:
+                    existing_pairs = {
+                        (iid, str(aid))
+                        for iid, aid in IssueAssignee.objects.filter(
+                            issue_id__in=matched_ids, assignee_id__in=assignees_add, deleted_at__isnull=True
+                        ).values_list("issue_id", "assignee_id")
+                    }
+                    to_create = [
+                        IssueAssignee(
+                            assignee_id=aid,
+                            issue_id=issue.id,
+                            project_id=project_id,
+                            workspace_id=project.workspace_id,
+                            created_by_id=issue.created_by_id or request.user.id,
+                            updated_by_id=request.user.id,
+                        )
+                        for issue in issues
+                        for aid in assignees_add
+                        if (issue.id, aid) not in existing_pairs
+                    ]
+                    if to_create:
+                        IssueAssignee.objects.bulk_create(to_create, batch_size=100, ignore_conflicts=True)
+                remove_set = set(assignees_remove or [])
+                add_list = assignees_add or []
+                for issue in issues:
+                    cur = [a for a in old_assignees_by_issue.get(issue.id, []) if a not in remove_set]
+                    for a in add_list:
+                        if a not in cur:
+                            cur.append(a)
+                    new_assignees_by_issue[issue.id] = cur
+
+            # Labels
+            new_labels_by_issue: dict[uuid.UUID, list[str]] = {}
+            if labels_replace is not None:
+                target_set = set(labels_replace)
+                IssueLabel.objects.filter(issue_id__in=matched_ids).exclude(label_id__in=target_set).delete()
+                existing_pairs = {
+                    (iid, str(lid))
+                    for iid, lid in IssueLabel.objects.filter(
+                        issue_id__in=matched_ids, label_id__in=target_set, deleted_at__isnull=True
+                    ).values_list("issue_id", "label_id")
+                }
+                to_create = [
+                    IssueLabel(
+                        label_id=lid,
+                        issue_id=issue.id,
+                        project_id=project_id,
+                        workspace_id=project.workspace_id,
+                        created_by_id=issue.created_by_id or request.user.id,
+                        updated_by_id=request.user.id,
+                    )
+                    for issue in issues
+                    for lid in labels_replace
+                    if (issue.id, lid) not in existing_pairs
+                ]
+                if to_create:
+                    IssueLabel.objects.bulk_create(to_create, batch_size=100, ignore_conflicts=True)
+                for issue in issues:
+                    new_labels_by_issue[issue.id] = list(labels_replace)
+            elif labels_add is not None or labels_remove is not None:
+                if labels_remove:
+                    IssueLabel.objects.filter(issue_id__in=matched_ids, label_id__in=labels_remove).delete()
+                if labels_add:
+                    existing_pairs = {
+                        (iid, str(lid))
+                        for iid, lid in IssueLabel.objects.filter(
+                            issue_id__in=matched_ids, label_id__in=labels_add, deleted_at__isnull=True
+                        ).values_list("issue_id", "label_id")
+                    }
+                    to_create = [
+                        IssueLabel(
+                            label_id=lid,
+                            issue_id=issue.id,
+                            project_id=project_id,
+                            workspace_id=project.workspace_id,
+                            created_by_id=issue.created_by_id or request.user.id,
+                            updated_by_id=request.user.id,
+                        )
+                        for issue in issues
+                        for lid in labels_add
+                        if (issue.id, lid) not in existing_pairs
+                    ]
+                    if to_create:
+                        IssueLabel.objects.bulk_create(to_create, batch_size=100, ignore_conflicts=True)
+                remove_set = set(labels_remove or [])
+                add_list = labels_add or []
+                for issue in issues:
+                    cur = [
+                        label_id
+                        for label_id in old_labels_by_issue.get(issue.id, [])
+                        if label_id not in remove_set
+                    ]
+                    for label_id in add_list:
+                        if label_id not in cur:
+                            cur.append(label_id)
+                    new_labels_by_issue[issue.id] = cur
+
+            # Workspace Tags
+            if tags_replace is not None:
+                target_set = set(tags_replace)
+                IssueTag.objects.filter(issue_id__in=matched_ids).exclude(tag_id__in=target_set).delete()
+                existing_pairs = {
+                    (iid, str(tid))
+                    for iid, tid in IssueTag.objects.filter(
+                        issue_id__in=matched_ids, tag_id__in=target_set, deleted_at__isnull=True
+                    ).values_list("issue_id", "tag_id")
+                }
+                to_create = [
+                    IssueTag(
+                        tag_id=tid,
+                        issue_id=issue.id,
+                        project_id=project_id,
+                        workspace_id=project.workspace_id,
+                        created_by_id=request.user.id,
+                        updated_by_id=request.user.id,
+                    )
+                    for issue in issues
+                    for tid in tags_replace
+                    if (issue.id, tid) not in existing_pairs
+                ]
+                if to_create:
+                    IssueTag.objects.bulk_create(to_create, batch_size=100, ignore_conflicts=True)
+            elif tags_add is not None or tags_remove is not None:
+                if tags_remove:
+                    IssueTag.objects.filter(issue_id__in=matched_ids, tag_id__in=tags_remove).delete()
+                if tags_add:
+                    existing_pairs = {
+                        (iid, str(tid))
+                        for iid, tid in IssueTag.objects.filter(
+                            issue_id__in=matched_ids, tag_id__in=tags_add, deleted_at__isnull=True
+                        ).values_list("issue_id", "tag_id")
+                    }
+                    to_create = [
+                        IssueTag(
+                            tag_id=tid,
+                            issue_id=issue.id,
+                            project_id=project_id,
+                            workspace_id=project.workspace_id,
+                            created_by_id=request.user.id,
+                            updated_by_id=request.user.id,
+                        )
+                        for issue in issues
+                        for tid in tags_add
+                        if (issue.id, tid) not in existing_pairs
+                    ]
+                    if to_create:
+                        IssueTag.objects.bulk_create(to_create, batch_size=100, ignore_conflicts=True)
+
+            # Modules
+            affected_module_ids = []
+            if modules_remove:
+                existing_mod_links = list(
+                    ModuleIssue.objects.filter(
+                        issue_id__in=matched_ids, module_id__in=modules_remove, deleted_at__isnull=True
+                    ).select_related("module")
+                )
+                for link in existing_mod_links:
+                    removed_module_names[str(link.module_id)] = link.module.name if link.module else ""
+                    module_removes_done.append((str(link.issue_id), str(link.module_id)))
+                if existing_mod_links:
+                    ModuleIssue.objects.filter(id__in=[link.id for link in existing_mod_links]).delete()
+                affected_module_ids.extend(modules_remove)
+
+            if modules_add:
+                existing_pairs = {
+                    (iid, str(mid))
+                    for iid, mid in ModuleIssue.objects.filter(
+                        issue_id__in=matched_ids, module_id__in=modules_add, deleted_at__isnull=True
+                    ).values_list("issue_id", "module_id")
+                }
+                to_create = []
+                for issue in issues:
+                    for mid in modules_add:
+                        if (issue.id, mid) not in existing_pairs:
+                            to_create.append(
+                                ModuleIssue(
+                                    module_id=mid,
+                                    issue_id=issue.id,
+                                    project_id=project_id,
+                                    workspace_id=project.workspace_id,
+                                    created_by_id=request.user.id,
+                                    updated_by_id=request.user.id,
+                                )
+                            )
+                            module_adds_created.append((str(issue.id), mid))
+                if to_create:
+                    ModuleIssue.objects.bulk_create(to_create, batch_size=100, ignore_conflicts=True)
+                affected_module_ids.extend(modules_add)
+
+            if affected_module_ids:
+                check_linked_module_time_budgets(list(dict.fromkeys(affected_module_ids)))
+
+            # Cycle
+            if has_cycle_update:
+                if target_cycle_id is None:
+                    existing_cycle_rows = list(
+                        CycleIssue.objects.filter(issue_id__in=matched_ids, deleted_at__isnull=True).select_related(
+                            "cycle"
+                        )
+                    )
+                    by_cycle: dict[str, tuple[str, list[str]]] = {}
+                    for row in existing_cycle_rows:
+                        cid = str(row.cycle_id)
+                        cname = row.cycle.name if row.cycle else ""
+                        by_cycle.setdefault(cid, (cname, []))[1].append(str(row.issue_id))
+                    cycle_deleted_entries = [(cid, cname, iids) for cid, (cname, iids) in by_cycle.items()]
+                    if existing_cycle_rows:
+                        CycleIssue.objects.filter(id__in=[row.id for row in existing_cycle_rows]).delete()
+                else:
+                    existing_cycle_rows = list(
+                        CycleIssue.objects.filter(issue_id__in=matched_ids, deleted_at__isnull=True)
+                    )
+                    existing_by_issue = {row.issue_id: row for row in existing_cycle_rows}
+                    rows_to_move = []
+                    new_rows = []
+                    for issue in issues:
+                        row = existing_by_issue.get(issue.id)
+                        if row is None:
+                            new_rows.append(
+                                CycleIssue(
+                                    project_id=project_id,
+                                    workspace_id=project.workspace_id,
+                                    cycle_id=target_cycle_id,
+                                    issue_id=issue.id,
+                                )
+                            )
+                        elif str(row.cycle_id) != target_cycle_id:
+                            cycle_updated_activity.append(
+                                {
+                                    "old_cycle_id": str(row.cycle_id),
+                                    "new_cycle_id": target_cycle_id,
+                                    "issue_id": str(issue.id),
+                                }
+                            )
+                            row.cycle_id = target_cycle_id
+                            rows_to_move.append(row)
+                    if new_rows:
+                        cycle_created_records = CycleIssue.objects.bulk_create(
+                            new_rows, ignore_conflicts=True, batch_size=100
+                        )
+                    if rows_to_move:
+                        CycleIssue.objects.bulk_update(rows_to_move, ["cycle_id"], batch_size=100)
+
+            actor_id_str = str(request.user.id)
+            project_id_str = str(project_id)
+            origin_url = base_host(request=request, is_app=True)
+            has_issue_field_changes = bool(
+                target_state is not None
+                or "priority" in updates
+                or has_parent_update
+                or has_start_date
+                or has_target_date
+                or has_deadline_at
+                or assignees_replace is not None
+                or assignees_add is not None
+                or assignees_remove is not None
+                or labels_replace is not None
+                or labels_add is not None
+                or labels_remove is not None
+            )
+
+            def _dispatch_activities():
+                if has_issue_field_changes:
+                    for issue in issues:
+                        req_payload: dict[str, object] = {}
+                        if target_state is not None:
+                            req_payload["state"] = str(target_state.id)
+                        if "priority" in updates:
+                            req_payload["priority"] = updates["priority"]
+                        if has_parent_update:
+                            req_payload["parent"] = target_parent_id
+                        if issue.id in per_issue_dates:
+                            dp = per_issue_dates[issue.id]
+                            if "start_date" in dp:
+                                req_payload["start_date"] = str(dp["start_date"]) if dp["start_date"] else None
+                            if "target_date" in dp:
+                                req_payload["target_date"] = str(dp["target_date"]) if dp["target_date"] else None
+                            if "deadline_at" in dp:
+                                req_payload["deadline_at"] = (
+                                    dp["deadline_at"].isoformat() if dp["deadline_at"] else None
+                                )
+                        if issue.id in new_assignees_by_issue:
+                            req_payload["assignees"] = new_assignees_by_issue[issue.id]
+                        if issue.id in new_labels_by_issue:
+                            req_payload["labels"] = new_labels_by_issue[issue.id]
+                        issue_activity.delay(
+                            type="issue.activity.updated",
+                            requested_data=json.dumps(req_payload, cls=DjangoJSONEncoder),
+                            actor_id=actor_id_str,
+                            issue_id=str(issue.id),
+                            project_id=project_id_str,
+                            current_instance=json.dumps(snapshots[issue.id], cls=DjangoJSONEncoder),
+                            epoch=epoch,
+                            origin=origin_url,
+                        )
+                for iid_str, mid_str in module_adds_created:
+                    issue_activity.delay(
+                        type="module.activity.created",
+                        requested_data=json.dumps({"module_id": mid_str}),
+                        actor_id=actor_id_str,
+                        issue_id=iid_str,
+                        project_id=project_id_str,
+                        current_instance=None,
+                        epoch=epoch,
+                        origin=origin_url,
+                    )
+                for iid_str, mid_str in module_removes_done:
+                    issue_activity.delay(
+                        type="module.activity.deleted",
+                        requested_data=json.dumps({"module_id": mid_str}),
+                        actor_id=actor_id_str,
+                        issue_id=iid_str,
+                        project_id=project_id_str,
+                        current_instance=json.dumps({"module_name": removed_module_names.get(mid_str, "")}),
+                        epoch=epoch,
+                        origin=origin_url,
+                    )
+                if cycle_created_records or cycle_updated_activity:
+                    from django.core import serializers as django_serializers
+
+                    issue_activity.delay(
+                        type="cycle.activity.created",
+                        requested_data=json.dumps({"cycles_list": [str(i.id) for i in issues]}),
+                        actor_id=actor_id_str,
+                        issue_id=None,
+                        project_id=project_id_str,
+                        current_instance=json.dumps(
+                            {
+                                "updated_cycle_issues": cycle_updated_activity,
+                                "created_cycle_issues": django_serializers.serialize("json", cycle_created_records),
+                            }
+                        ),
+                        epoch=epoch,
+                        origin=origin_url,
+                    )
+                for cid, cname, iids in cycle_deleted_entries:
+                    issue_activity.delay(
+                        type="cycle.activity.deleted",
+                        requested_data=json.dumps({"cycle_id": cid, "cycle_name": cname, "issues": iids}),
+                        actor_id=actor_id_str,
+                        issue_id=None,
+                        project_id=project_id_str,
+                        current_instance=None,
+                        epoch=epoch,
+                        origin=origin_url,
+                    )
+
+            transaction.on_commit(_dispatch_activities)
+
+        return Response(
+            {
+                "dry_run": False,
+                "matched_count": len(issues),
+                "updated_count": len(issues),
+                "not_found_ids": not_found_ids,
+                "updated_ids": [str(issue.id) for issue in issues],
+                "updated_keys": [f"{project.identifier}-{issue.sequence_id}" for issue in issues],
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class LabelListCreateAPIEndpoint(BaseAPIView):
@@ -1663,7 +2762,11 @@ class IssueCommentListCreateAPIEndpoint(BaseAPIView):
             api_token = getattr(request, "api_token", None)
             actor_override = (
                 request.data.get("created_by")
-                if (api_token is not None and getattr(api_token, "is_service", False) and request.data.get("created_by"))
+                if (
+                    api_token is not None
+                    and getattr(api_token, "is_service", False)
+                    and request.data.get("created_by")
+                )
                 else request.user.id
             )
             issue_comment.created_at = request.data.get("created_at", timezone.now())

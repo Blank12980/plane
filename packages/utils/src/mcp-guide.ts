@@ -45,8 +45,16 @@ export const MCP_SCOPES: TMcpScopeInfo[] = [
   },
 ];
 
+export type TMcpScopePreset = {
+  id: string;
+  title: string;
+  description: string;
+  scopes: string[];
+  optionalScopes?: string[];
+};
+
 /** Ready-made scope sets for the "create token" form. */
-export const MCP_SCOPE_PRESETS: { id: string; title: string; description: string; scopes: string[] }[] = [
+export const MCP_SCOPE_PRESETS: TMcpScopePreset[] = [
   {
     id: "read",
     title: "Только чтение",
@@ -56,8 +64,10 @@ export const MCP_SCOPE_PRESETS: { id: string; title: string; description: string
   {
     id: "assistant",
     title: "Помощник",
-    description: "Читает, создаёт и меняет задачи, комментирует, списывает время.",
+    description:
+      "Читает, создаёт и меняет задачи, комментирует, списывает время, управляет личными настройками и уведомлениями.",
     scopes: ["read", "issues:write", "comments:write", "worklogs:write"],
+    optionalScopes: ["user:settings"],
   },
   {
     id: "planner",
@@ -73,8 +83,25 @@ export const MCP_SCOPE_PRESETS: { id: string; title: string; description: string
       "modules:write",
       "intake:write",
     ],
+    optionalScopes: ["user:settings"],
   },
 ];
+
+export function resolveMcpScopePresets(allowedScopes: string[]): Omit<TMcpScopePreset, "optionalScopes">[] {
+  return MCP_SCOPE_PRESETS.filter((preset) => preset.scopes.every((scope) => allowedScopes.includes(scope))).map(
+    (preset) => ({
+      id: preset.id,
+      title: preset.title,
+      description: preset.description,
+      scopes: [
+        ...preset.scopes,
+        ...(preset.optionalScopes ?? []).filter(
+          (scope) => allowedScopes.includes(scope) && !preset.scopes.includes(scope)
+        ),
+      ],
+    })
+  );
+}
 
 export const MCP_TOOL_GROUPS: { title: string; scope: string; tools: string[]; description: string }[] = [
   {
@@ -86,8 +113,16 @@ export const MCP_TOOL_GROUPS: { title: string; scope: string; tools: string[]; d
   {
     title: "Задачи",
     scope: "read / issues:write",
-    tools: ["search_work_items", "get_work_item", "list_work_items", "create_work_item", "update_work_item"],
-    description: "Поиск, чтение, создание и изменение задач; задачу можно указывать ключом, например WEB-123.",
+    tools: [
+      "search_work_items",
+      "get_work_item",
+      "list_work_items",
+      "create_work_item",
+      "update_work_item",
+      "bulk_update_work_items",
+    ],
+    description:
+      "Поиск, чтение (включая фильтрацию по модулям и циклам), создание, одиночное и массовое изменение задач; задачу можно указывать ключом, например WEB-123.",
   },
   {
     title: "Обсуждение",
@@ -98,8 +133,22 @@ export const MCP_TOOL_GROUPS: { title: string; scope: string; tools: string[]; d
   {
     title: "Планирование",
     scope: "read / cycles:write / modules:write / intake:write",
-    tools: ["list_cycles", "create_cycle", "add_work_items_to_cycle", "list_modules", "list_intake", "triage_intake"],
-    description: "Циклы, модули и входящие задачи.",
+    tools: [
+      "list_cycles",
+      "create_cycle",
+      "list_cycle_work_items",
+      "add_work_items_to_cycle",
+      "remove_work_items_from_cycle",
+      "list_modules",
+      "create_module",
+      "update_module",
+      "list_module_work_items",
+      "add_work_items_to_module",
+      "remove_work_items_from_module",
+      "list_intake",
+      "triage_intake",
+    ],
+    description: "Циклы, модули (включая списки и массовое добавление/удаление задач) и входящие задачи.",
   },
   {
     title: "Теги и время",
