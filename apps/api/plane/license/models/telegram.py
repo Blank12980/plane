@@ -136,6 +136,6 @@ class TelegramDeliveryLog(models.Model):
         db_table = "telegram_delivery_logs"
         ordering = ("-created_at",)
         indexes = [
-            models.Index(fields=["status", "created_at"]),
-            models.Index(fields=["event_type", "created_at"]),
+            models.Index(fields=["status", "created_at"], name="telegram_de_status_7b2d1a_idx"),
+            models.Index(fields=["event_type", "created_at"], name="telegram_de_event_t_4c9e2b_idx"),
         ]

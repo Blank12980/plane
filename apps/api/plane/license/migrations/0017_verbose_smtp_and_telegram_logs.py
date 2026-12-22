@@ -60,10 +60,6 @@ class Migration(migrations.Migration):
                 "verbose_name_plural": "SMTP delivery logs",
                 "db_table": "smtp_delivery_logs",
                 "ordering": ("-created_at",),
-                "indexes": [
-                    models.Index(fields=["status", "created_at"], name="smtp_delive_status_66f5a3_idx"),
-                    models.Index(fields=["source", "created_at"], name="smtp_delive_source_8e0f1c_idx"),
-                ],
             },
         ),
         migrations.CreateModel(
@@ -110,10 +106,22 @@ class Migration(migrations.Migration):
                 "verbose_name_plural": "Telegram delivery logs",
                 "db_table": "telegram_delivery_logs",
                 "ordering": ("-created_at",),
-                "indexes": [
-                    models.Index(fields=["status", "created_at"], name="telegram_de_status_7b2d1a_idx"),
-                    models.Index(fields=["event_type", "created_at"], name="telegram_de_event_t_4c9e2b_idx"),
-                ],
             },
+        ),
+        migrations.AddIndex(
+            model_name="smtpdeliverylog",
+            index=models.Index(fields=["status", "created_at"], name="smtp_delive_status_66f5a3_idx"),
+        ),
+        migrations.AddIndex(
+            model_name="smtpdeliverylog",
+            index=models.Index(fields=["source", "created_at"], name="smtp_delive_source_8e0f1c_idx"),
+        ),
+        migrations.AddIndex(
+            model_name="telegramdeliverylog",
+            index=models.Index(fields=["status", "created_at"], name="telegram_de_status_7b2d1a_idx"),
+        ),
+        migrations.AddIndex(
+            model_name="telegramdeliverylog",
+            index=models.Index(fields=["event_type", "created_at"], name="telegram_de_event_t_4c9e2b_idx"),
         ),
     ]

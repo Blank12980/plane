@@ -85,14 +85,14 @@ def _merge_state_into(
 ):
     now = timezone.now()
     issues_to_move = list(
-        Issue.objects.using(db_alias)
+        Issue._default_manager.using(db_alias)
         .filter(state_id=source_state.id, deleted_at__isnull=True)
         .only("id", "project_id", "workspace_id", "state_id")
     )
 
     if record_migration_activity and issues_to_move:
         existing_issue_ids = set(
-            IssueActivity.objects.using(db_alias)
+            IssueActivity._default_manager.using(db_alias)
             .filter(
                 comment=STATUS_MODEL_MIGRATION_MARKER,
                 old_identifier=source_state.id,
@@ -120,17 +120,17 @@ def _merge_state_into(
             if issue.id not in existing_issue_ids
         ]
         if activities:
-            IssueActivity.objects.using(db_alias).bulk_create(activities, batch_size=500)
+            IssueActivity._default_manager.using(db_alias).bulk_create(activities, batch_size=500)
 
     if issues_to_move:
-        Issue.objects.using(db_alias).filter(state_id=source_state.id, deleted_at__isnull=True).update(
+        Issue._default_manager.using(db_alias).filter(state_id=source_state.id, deleted_at__isnull=True).update(
             state_id=target_state.id
         )
 
-    DraftIssue.objects.using(db_alias).filter(state_id=source_state.id, deleted_at__isnull=True).update(
+    DraftIssue._default_manager.using(db_alias).filter(state_id=source_state.id, deleted_at__isnull=True).update(
         state_id=target_state.id
     )
-    Project.objects.using(db_alias).filter(pk=source_state.project_id, default_state_id=source_state.id).update(
+    Project._default_manager.using(db_alias).filter(pk=source_state.project_id, default_state_id=source_state.id).update(
         default_state_id=target_state.id
     )
 
@@ -147,10 +147,10 @@ def apply_new_status_model(apps, schema_editor):
     IssueActivity = apps.get_model("db", "IssueActivity")
     db_alias = schema_editor.connection.alias
 
-    for project in Project.objects.using(db_alias).filter(deleted_at__isnull=True).iterator():
+    for project in Project._default_manager.using(db_alias).filter(deleted_at__isnull=True).iterator():
         states_by_name = {
             state.name: state
-            for state in State.objects.using(db_alias).filter(
+            for state in State._default_manager.using(db_alias).filter(
                 project_id=project.id,
                 deleted_at__isnull=True,
                 is_triage=False,
@@ -191,7 +191,7 @@ def apply_new_status_model(apps, schema_editor):
             if spec["name"] in states_by_name:
                 continue
             is_default = bool(spec["default"]) and not has_default
-            new_state = State.objects.using(db_alias).create(
+            new_state = State._default_manager.using(db_alias).create(
                 name=spec["name"],
                 slug=slugify(spec["name"]),
                 color=spec["color"],
@@ -224,7 +224,7 @@ def apply_new_status_model(apps, schema_editor):
         dev_state = states_by_name.get("Разработка")
         if dev_state is not None:
             in_progress_states = list(
-                State.objects.using(db_alias)
+                State._default_manager.using(db_alias)
                 .filter(
                     project_id=project.id,
                     deleted_at__isnull=True,

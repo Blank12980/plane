@@ -98,6 +98,6 @@ class SmtpDeliveryLog(models.Model):
         db_table = "smtp_delivery_logs"
         ordering = ("-created_at",)
         indexes = [
-            models.Index(fields=["status", "created_at"]),
-            models.Index(fields=["source", "created_at"]),
+            models.Index(fields=["status", "created_at"], name="smtp_delive_status_66f5a3_idx"),
+            models.Index(fields=["source", "created_at"], name="smtp_delive_source_8e0f1c_idx"),
         ]

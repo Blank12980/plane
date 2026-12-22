@@ -152,3 +152,43 @@ class TestDefaultStates:
         assert activities.count() == 1
         assert activities.first().old_value == "В работе"
         assert activities.first().new_value == "Разработка"
+
+    @pytest.mark.django_db
+    def test_0146_migration_works_with_historical_issue_without_objects_manager(self, workspace, create_user):
+        """Regression: migration 0082 replaced Issue's historical manager with issue_objects (no .objects)."""
+        project = Project.objects.create(name="Historical mgr project", identifier="HMP", workspace=workspace)
+        in_progress = State.objects.create(
+            name="В работе",
+            color="#F59E0B",
+            sequence=35000,
+            group=StateGroup.STARTED.value,
+            project=project,
+            workspace=workspace,
+        )
+        issue = Issue.objects.create(
+            name="Historical task",
+            project=project,
+            workspace=workspace,
+            state=in_progress,
+            created_by=create_user,
+        )
+
+        class _HistoricalIssueProxy:
+            _default_manager = Issue.issue_objects
+
+        class _HistoricalAppsProxy:
+            def get_model(self, app_label, model_name):
+                if app_label == "db" and model_name == "Issue":
+                    return _HistoricalIssueProxy
+                return apps.get_model(app_label, model_name)
+
+        migration = import_module("plane.db.migrations.0146_workspace_slug_aliases_and_status_model")
+        schema_editor = SimpleNamespace(connection=connection)
+        assert not hasattr(_HistoricalIssueProxy, "objects")
+
+        migration.apply_new_status_model(_HistoricalAppsProxy(), schema_editor)
+
+        dev_state = State.objects.get(project=project, name="Разработка")
+        issue.refresh_from_db()
+        assert issue.state_id == dev_state.id
+        assert not State.objects.filter(pk=in_progress.id).exists()
