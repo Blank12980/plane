@@ -13,6 +13,7 @@
 # Python imports
 import ipaddress
 import re
+import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -315,6 +316,8 @@ class TelegramBotClient:
         text: str,
         parse_mode: str = "HTML",
         disable_web_page_preview: bool = True,
+        event_type: str = "",
+        recipient_hint: dict[str, Any] | None = None,
     ) -> dict:
         payload: dict[str, Any] = {
             "chat_id": int(chat_id),
@@ -327,5 +330,61 @@ class TelegramBotClient:
             payload["text"] = plain[: MAX_MESSAGE_LENGTH - 3] + "..."
         else:
             payload["parse_mode"] = parse_mode
-        result = self._call("sendMessage", payload)
-        return result if isinstance(result, dict) else {}
+
+        start = time.monotonic()
+        try:
+            result = self._call("sendMessage", payload)
+        except TelegramAPIError as exc:
+            duration_ms = max(0, int(round((time.monotonic() - start) * 1000)))
+            from plane.notifications.delivery_logging import (
+                is_telegram_verbose_logging_enabled,
+                record_telegram_delivery_log,
+            )
+
+            if is_telegram_verbose_logging_enabled():
+                record_telegram_delivery_log(
+                    status="failed",
+                    chat_id=int(chat_id),
+                    message_text=str(payload["text"]),
+                    event_type=event_type,
+                    parse_mode=str(payload.get("parse_mode") or ""),
+                    payload={
+                        "chat_id": int(chat_id),
+                        "parse_mode": payload.get("parse_mode") or "",
+                        "disable_web_page_preview": bool(disable_web_page_preview),
+                    },
+                    http_status=exc.status_code or None,
+                    error_code=exc.error_code,
+                    error_message=exc.description,
+                    proxy_used=self.uses_proxy,
+                    duration_ms=duration_ms,
+                    recipient_hint=recipient_hint,
+                )
+            raise
+
+        duration_ms = max(0, int(round((time.monotonic() - start) * 1000)))
+        result_dict = result if isinstance(result, dict) else {}
+        from plane.notifications.delivery_logging import (
+            is_telegram_verbose_logging_enabled,
+            record_telegram_delivery_log,
+        )
+
+        if is_telegram_verbose_logging_enabled():
+            record_telegram_delivery_log(
+                status="sent",
+                chat_id=int(chat_id),
+                message_text=str(payload["text"]),
+                event_type=event_type,
+                parse_mode=str(payload.get("parse_mode") or ""),
+                payload={
+                    "chat_id": int(chat_id),
+                    "parse_mode": payload.get("parse_mode") or "",
+                    "disable_web_page_preview": bool(disable_web_page_preview),
+                },
+                telegram_message_id=result_dict.get("message_id"),
+                http_status=200,
+                proxy_used=self.uses_proxy,
+                duration_ms=duration_ms,
+                recipient_hint=recipient_hint,
+            )
+        return result_dict

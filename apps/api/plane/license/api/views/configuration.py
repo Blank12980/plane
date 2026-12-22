@@ -224,6 +224,7 @@ class EmailCredentialCheckEndpoint(BaseAPIView):
                 to=[receiver_email],
                 connection=connection,
             )
+            msg._gizmo_source = "test"
             msg.send(fail_silently=False)
             return Response({"message": "Email successfully sent."}, status=status.HTTP_200_OK)
         except BadHeaderError:

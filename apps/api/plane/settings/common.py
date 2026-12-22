@@ -236,7 +236,7 @@ TIME_ZONE = "UTC"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Email settings
-EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+EMAIL_BACKEND = "plane.notifications.smtp_logging_backend.LoggingSMTPEmailBackend"
 
 # Storage Settings
 # Use Minio settings

@@ -21,6 +21,7 @@ type TPolicyDraft = Pick<
   | "allow_immediate_delivery"
   | "include_comment_body_allowed"
   | "rate_limit_per_user_per_minute"
+  | "verbose_logging_enabled"
 >;
 
 const pickDraft = (s: TTelegramAdminSettings): TPolicyDraft => ({
@@ -29,6 +30,7 @@ const pickDraft = (s: TTelegramAdminSettings): TPolicyDraft => ({
   allow_immediate_delivery: s.allow_immediate_delivery,
   include_comment_body_allowed: s.include_comment_body_allowed,
   rate_limit_per_user_per_minute: s.rate_limit_per_user_per_minute,
+  verbose_logging_enabled: s.verbose_logging_enabled,
 });
 
 export function TelegramPolicyTab() {
@@ -128,6 +130,21 @@ export function TelegramPolicyTab() {
         <ToggleSwitch
           value={draft.include_comment_body_allowed}
           onChange={(value) => setDraft({ ...draft, include_comment_body_allowed: value })}
+          size="sm"
+        />
+      </div>
+
+      <div className="flex items-center justify-between gap-4 border-t border-subtle pt-4">
+        <div>
+          <div className="text-13 font-medium text-primary">Подробное логирование Telegram-бота</div>
+          <div className="text-12 text-tertiary">
+            Сохраняет все исходящие сообщения бота (режим доставки, получатель, текст, payload и статус). Включайте
+            только на время отладки и очищайте журнал после диагностики.
+          </div>
+        </div>
+        <ToggleSwitch
+          value={draft.verbose_logging_enabled}
+          onChange={(value) => setDraft({ ...draft, verbose_logging_enabled: value })}
           size="sm"
         />
       </div>

@@ -8,9 +8,15 @@ import { API_BASE_URL } from "@plane/constants";
 import type {
   TEmailNotificationAdminOverview,
   TEmailNotificationAdminUpdate,
+  TSmtpDeliveryLogDetail,
+  TSmtpDeliveryLogListResponse,
+  TSmtpDeliveryLogQuery,
   TTelegramAdminLink,
   TTelegramAdminOverview,
   TTelegramAdminUpdate,
+  TTelegramDeliveryLogDetail,
+  TTelegramDeliveryLogListResponse,
+  TTelegramDeliveryLogQuery,
   TTelegramVerifyResult,
   TTelegramWorkerSecretsResult,
   TUserNotificationPreferences,
@@ -44,6 +50,32 @@ export class NotificationsService extends APIService {
     data: TEmailNotificationAdminUpdate
   ): Promise<TEmailNotificationAdminOverview> {
     return this.patch("/api/instances/email-notifications/", data)
+      .then((response) => response.data)
+      .catch((error) => {
+        throw error?.response?.data;
+      });
+  }
+
+  async adminSmtpLogs(params?: TSmtpDeliveryLogQuery): Promise<TSmtpDeliveryLogListResponse> {
+    return this.get("/api/instances/email-notifications/logs/", { params })
+      .then((response) => response.data)
+      .catch((error) => {
+        throw error?.response?.data;
+      });
+  }
+
+  async adminSmtpLogDetail(logId: string): Promise<TSmtpDeliveryLogDetail> {
+    return this.get(`/api/instances/email-notifications/logs/${logId}/`)
+      .then((response) => response.data)
+      .catch((error) => {
+        throw error?.response?.data;
+      });
+  }
+
+  async adminClearSmtpLogs(olderThanDays?: number): Promise<{ deleted: number }> {
+    return this.delete("/api/instances/email-notifications/logs/", {
+      params: olderThanDays ? { older_than_days: olderThanDays } : undefined,
+    })
       .then((response) => response.data)
       .catch((error) => {
         throw error?.response?.data;
@@ -130,6 +162,32 @@ export class NotificationsService extends APIService {
   async adminDeleteTelegramLink(linkId: string): Promise<void> {
     return this.delete(`/api/instances/telegram/links/${linkId}/`)
       .then(() => undefined)
+      .catch((error) => {
+        throw error?.response?.data;
+      });
+  }
+
+  async adminTelegramLogs(params?: TTelegramDeliveryLogQuery): Promise<TTelegramDeliveryLogListResponse> {
+    return this.get("/api/instances/telegram/logs/", { params })
+      .then((response) => response.data)
+      .catch((error) => {
+        throw error?.response?.data;
+      });
+  }
+
+  async adminTelegramLogDetail(logId: string): Promise<TTelegramDeliveryLogDetail> {
+    return this.get(`/api/instances/telegram/logs/${logId}/`)
+      .then((response) => response.data)
+      .catch((error) => {
+        throw error?.response?.data;
+      });
+  }
+
+  async adminClearTelegramLogs(olderThanDays?: number): Promise<{ deleted: number }> {
+    return this.delete("/api/instances/telegram/logs/", {
+      params: olderThanDays ? { older_than_days: olderThanDays } : undefined,
+    })
+      .then((response) => response.data)
       .catch((error) => {
         throw error?.response?.data;
       });

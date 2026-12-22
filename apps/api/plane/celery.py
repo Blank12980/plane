@@ -77,6 +77,10 @@ app.conf.beat_schedule = {
         "task": "plane.bgtasks.telegram_notification_task.delete_telegram_notification_logs",
         "schedule": crontab(hour=2, minute=50),  # UTC 02:50
     },
+    "check-every-day-to-delete-verbose-delivery-logs": {
+        "task": "plane.bgtasks.cleanup_task.delete_verbose_delivery_logs",
+        "schedule": crontab(hour=2, minute=55),  # UTC 02:55
+    },
     "check-every-day-to-delete-page-versions": {
         "task": "plane.bgtasks.cleanup_task.delete_page_versions",
         "schedule": crontab(hour=3, minute=0),  # UTC 03:00

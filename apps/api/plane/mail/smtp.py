@@ -92,6 +92,7 @@ def send_message(mailbox, payload):
         use_ssl=config.smtp_use_ssl,
     )
     message = build_email_message(mailbox, payload, connection=connection)
+    message._gizmo_source = "mail"
     raw_message = message.message().as_bytes()
     sent_count = message.send()
     append_message(mailbox, "sent", raw_message, flags=["\\Seen"])

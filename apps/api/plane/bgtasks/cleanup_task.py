@@ -477,3 +477,23 @@ def delete_webhook_logs():
         task_name="Webhook Log",
         collection_name="webhook_logs",
     )
+
+
+@shared_task
+def delete_verbose_delivery_logs():
+    """Daily cleanup of old verbose SMTP and Telegram delivery logs."""
+    from plane.license.models import SmtpDeliveryLog, TelegramDeliveryLog
+
+    try:
+        retention_days = max(1, int(os.environ.get("VERBOSE_DELIVERY_LOG_RETENTION_DAYS", 30)))
+    except (TypeError, ValueError):
+        retention_days = 30
+    cutoff = timezone.now() - timedelta(days=retention_days)
+    smtp_deleted, _ = SmtpDeliveryLog.objects.filter(created_at__lte=cutoff).delete()
+    tg_deleted, _ = TelegramDeliveryLog.objects.filter(created_at__lte=cutoff).delete()
+    logger.info(
+        "Verbose delivery logs cleanup completed (retention=%dd, smtp_deleted=%d, telegram_deleted=%d)",
+        retention_days,
+        smtp_deleted,
+        tg_deleted,
+    )

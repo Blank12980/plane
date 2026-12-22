@@ -9,6 +9,7 @@ from datetime import timedelta
 from typing import Any
 
 # Django imports
+from django.db.models import Count, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
@@ -26,10 +27,19 @@ from plane.db.models import (
 )
 from plane.license.api.permissions import InstanceSuperAdminPermission
 from plane.license.models import (
+    SMTP_LOG_STATUS_FAILED,
+    SMTP_LOG_STATUS_SENT,
     TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER,
     TELEGRAM_DELIVERY_MODE_POLLING,
     TELEGRAM_DELIVERY_MODE_WEBHOOK,
+    TELEGRAM_LOG_STATUS_AUTH_ERROR,
+    TELEGRAM_LOG_STATUS_DEAD,
+    TELEGRAM_LOG_STATUS_FAILED,
+    TELEGRAM_LOG_STATUS_RETRY,
+    TELEGRAM_LOG_STATUS_SENT,
     EmailNotificationSettings,
+    SmtpDeliveryLog,
+    TelegramDeliveryLog,
     TelegramSettings,
 )
 from plane.license.utils.encryption import encrypt_data
@@ -73,6 +83,7 @@ class EmailNotificationSettingsSerializer(serializers.Serializer):
     batch_interval_minutes = serializers.IntegerField(required=False, min_value=1, max_value=60)
     include_comment_body = serializers.BooleanField(required=False)
     rate_limit_per_user_per_hour = serializers.IntegerField(required=False, min_value=1, max_value=1000)
+    verbose_logging_enabled = serializers.BooleanField(required=False)
 
 
 class TelegramSettingsUpdateSerializer(serializers.Serializer):
@@ -101,6 +112,7 @@ class TelegramSettingsUpdateSerializer(serializers.Serializer):
     allow_immediate_delivery = serializers.BooleanField(required=False)
     include_comment_body_allowed = serializers.BooleanField(required=False)
     rate_limit_per_user_per_minute = serializers.IntegerField(required=False, min_value=1, max_value=60)
+    verbose_logging_enabled = serializers.BooleanField(required=False)
 
 
 def email_notifications_admin_payload() -> dict:
@@ -116,6 +128,7 @@ def email_notifications_admin_payload() -> dict:
             "batch_interval_minutes": policy["batch_interval_minutes"],
             "include_comment_body": policy["include_comment_body"],
             "rate_limit_per_user_per_hour": policy["rate_limit_per_user_per_hour"],
+            "verbose_logging_enabled": policy["verbose_logging_enabled"],
         },
         "smtp": smtp,
         "active": policy["active"],
@@ -165,6 +178,7 @@ def telegram_admin_payload() -> dict:
             "allow_immediate_delivery": policy["allow_immediate_delivery"],
             "include_comment_body_allowed": policy["include_comment_body_allowed"],
             "rate_limit_per_user_per_minute": policy["rate_limit_per_user_per_minute"],
+            "verbose_logging_enabled": policy["verbose_logging_enabled"],
         },
         "active": policy["active"],
         "default_webhook_url": compute_default_webhook_url(),
@@ -287,6 +301,7 @@ def apply_telegram_settings_update(user, data: dict) -> tuple[dict, str | None]:
         "allow_immediate_delivery",
         "include_comment_body_allowed",
         "rate_limit_per_user_per_minute",
+        "verbose_logging_enabled",
     ):
         if field in validated:
             setattr(row, field, validated[field])
@@ -630,3 +645,287 @@ class TelegramWorkerSecretsEndpoint(BaseAPIView):
         )
         response["Cache-Control"] = "no-store"
         return response
+
+
+def _no_store_response(payload: dict, http_status: int = status.HTTP_200_OK) -> Response:
+    response = Response(payload, status=http_status)
+    response["Cache-Control"] = "no-store"
+    return response
+
+
+def _parse_int_param(raw: Any, default: int, *, min_value: int, max_value: int) -> int:
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(min_value, min(max_value, value))
+
+
+def _serialize_smtp_delivery_log(log: SmtpDeliveryLog, *, include_detail: bool = False) -> dict[str, Any]:
+    preview = (log.body_text or "").strip()
+    if not preview and log.body_html:
+        preview = log.body_html.strip()
+    data: dict[str, Any] = {
+        "id": str(log.id),
+        "status": log.status,
+        "from_email": log.from_email,
+        "to_emails": list(log.to_emails or []),
+        "cc_emails": list(log.cc_emails or []),
+        "bcc_emails": list(log.bcc_emails or []),
+        "subject": log.subject,
+        "body_preview": preview[:240],
+        "has_html": bool(log.body_html),
+        "attachments_count": len(log.attachments or []),
+        "smtp_host": log.smtp_host,
+        "smtp_port": log.smtp_port,
+        "source": log.source,
+        "error_message": log.error_message,
+        "duration_ms": log.duration_ms,
+        "created_at": log.created_at.isoformat() if log.created_at else None,
+    }
+    if include_detail:
+        data.update(
+            {
+                "reply_to": list(log.reply_to or []),
+                "body_text": log.body_text,
+                "body_html": log.body_html,
+                "body_truncated": bool(log.body_truncated),
+                "attachments": list(log.attachments or []),
+                "use_tls": bool(log.use_tls),
+                "use_ssl": bool(log.use_ssl),
+            }
+        )
+    return data
+
+
+def _serialize_telegram_delivery_log(log: TelegramDeliveryLog, *, include_detail: bool = False) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "id": str(log.id),
+        "status": log.status,
+        "delivery_mode": log.delivery_mode,
+        "bot_username": log.bot_username,
+        "chat_id": log.chat_id,
+        "recipient_user_id": str(log.recipient_user_id) if log.recipient_user_id else None,
+        "recipient_email": log.recipient_email,
+        "recipient_username": log.recipient_username,
+        "recipient_display": log.recipient_display,
+        "event_type": log.event_type,
+        "message_preview": (log.message_text or "").strip()[:240],
+        "http_status": log.http_status,
+        "error_code": log.error_code,
+        "error_message": log.error_message,
+        "proxy_used": bool(log.proxy_used),
+        "duration_ms": log.duration_ms,
+        "created_at": log.created_at.isoformat() if log.created_at else None,
+    }
+    if include_detail:
+        data.update(
+            {
+                "delivery_id": log.delivery_id,
+                "parse_mode": log.parse_mode,
+                "message_text": log.message_text,
+                "payload": log.payload if isinstance(log.payload, dict) else {},
+                "telegram_message_id": log.telegram_message_id,
+            }
+        )
+    return data
+
+
+class SmtpDeliveryLogsEndpoint(BaseAPIView):
+    """Inspect and clear verbose outbound SMTP delivery logs in God Mode."""
+
+    permission_classes = [InstanceSuperAdminPermission]
+
+    def get(self, request, pk=None):
+        if pk is not None:
+            log = get_object_or_404(SmtpDeliveryLog, pk=pk)
+            return _no_store_response(_serialize_smtp_delivery_log(log, include_detail=True))
+
+        days = _parse_int_param(request.query_params.get("days"), 30, min_value=1, max_value=365)
+        limit = _parse_int_param(request.query_params.get("limit"), 50, min_value=1, max_value=200)
+        offset = _parse_int_param(request.query_params.get("offset"), 0, min_value=0, max_value=1_000_000)
+        status_filter = (request.query_params.get("status") or "").strip().lower()
+        source_filter = (request.query_params.get("source") or "").strip().lower()
+        q = (request.query_params.get("q") or "").strip()
+
+        since = timezone.now() - timedelta(days=days)
+        base_qs = SmtpDeliveryLog.objects.filter(created_at__gte=since)
+        counts = base_qs.aggregate(
+            total=Count("id"),
+            sent=Count("id", filter=Q(status=SMTP_LOG_STATUS_SENT)),
+            failed=Count("id", filter=Q(status=SMTP_LOG_STATUS_FAILED)),
+        )
+
+        qs = base_qs
+        if status_filter in (SMTP_LOG_STATUS_SENT, SMTP_LOG_STATUS_FAILED):
+            qs = qs.filter(status=status_filter)
+        elif status_filter:
+            return _no_store_response(
+                {"error": "Invalid status filter."},
+                http_status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if source_filter:
+            qs = qs.filter(source=source_filter)
+        if q:
+            qs = qs.filter(
+                Q(subject__icontains=q)
+                | Q(from_email__icontains=q)
+                | Q(recipients_text__icontains=q)
+                | Q(body_text__icontains=q)
+                | Q(error_message__icontains=q)
+            )
+
+        total = qs.count()
+        rows = list(qs.order_by("-created_at")[offset : offset + limit])
+        policy = get_email_notification_policy()
+        return _no_store_response(
+            {
+                "verbose_logging_enabled": bool(policy.get("verbose_logging_enabled", False)),
+                "total": total,
+                "counts": {
+                    "total": counts["total"] or 0,
+                    "sent": counts["sent"] or 0,
+                    "failed": counts["failed"] or 0,
+                },
+                "results": [_serialize_smtp_delivery_log(row) for row in rows],
+            }
+        )
+
+    def delete(self, request):
+        raw_days = request.query_params.get("older_than_days")
+        if raw_days is not None and str(raw_days).strip() != "":
+            try:
+                days = int(raw_days)
+            except (TypeError, ValueError):
+                return _no_store_response(
+                    {"error": "older_than_days must be a positive integer."},
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+            if days < 1:
+                return _no_store_response(
+                    {"error": "older_than_days must be a positive integer."},
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+            cutoff = timezone.now() - timedelta(days=days)
+            deleted, _ = SmtpDeliveryLog.objects.filter(created_at__lte=cutoff).delete()
+        else:
+            deleted, _ = SmtpDeliveryLog.objects.all().delete()
+        return _no_store_response({"deleted": deleted})
+
+
+class TelegramDeliveryLogsEndpoint(BaseAPIView):
+    """Inspect and clear verbose outbound Telegram bot delivery logs in God Mode."""
+
+    permission_classes = [InstanceSuperAdminPermission]
+
+    def get(self, request, pk=None):
+        if pk is not None:
+            log = get_object_or_404(TelegramDeliveryLog, pk=pk)
+            return _no_store_response(_serialize_telegram_delivery_log(log, include_detail=True))
+
+        days = _parse_int_param(request.query_params.get("days"), 30, min_value=1, max_value=365)
+        limit = _parse_int_param(request.query_params.get("limit"), 50, min_value=1, max_value=200)
+        offset = _parse_int_param(request.query_params.get("offset"), 0, min_value=0, max_value=1_000_000)
+        status_filter = (request.query_params.get("status") or "").strip().lower()
+        mode_filter = (request.query_params.get("delivery_mode") or "").strip().lower()
+        event_filter = (request.query_params.get("event_type") or "").strip()
+        q = (request.query_params.get("q") or "").strip()
+
+        since = timezone.now() - timedelta(days=days)
+        base_qs = TelegramDeliveryLog.objects.filter(created_at__gte=since)
+        counts = base_qs.aggregate(
+            total=Count("id"),
+            sent=Count("id", filter=Q(status=TELEGRAM_LOG_STATUS_SENT)),
+            failed=Count("id", filter=Q(status=TELEGRAM_LOG_STATUS_FAILED)),
+            retry=Count("id", filter=Q(status=TELEGRAM_LOG_STATUS_RETRY)),
+            dead=Count("id", filter=Q(status=TELEGRAM_LOG_STATUS_DEAD)),
+            auth_error=Count("id", filter=Q(status=TELEGRAM_LOG_STATUS_AUTH_ERROR)),
+        )
+
+        valid_statuses = {
+            TELEGRAM_LOG_STATUS_SENT,
+            TELEGRAM_LOG_STATUS_FAILED,
+            TELEGRAM_LOG_STATUS_RETRY,
+            TELEGRAM_LOG_STATUS_DEAD,
+            TELEGRAM_LOG_STATUS_AUTH_ERROR,
+        }
+        qs = base_qs
+        if status_filter:
+            if status_filter not in valid_statuses:
+                return _no_store_response(
+                    {"error": "Invalid status filter."},
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+            qs = qs.filter(status=status_filter)
+
+        valid_modes = {
+            TELEGRAM_DELIVERY_MODE_WEBHOOK,
+            TELEGRAM_DELIVERY_MODE_POLLING,
+            TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER,
+        }
+        if mode_filter:
+            if mode_filter not in valid_modes:
+                return _no_store_response(
+                    {"error": "Invalid delivery_mode filter."},
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+            qs = qs.filter(delivery_mode=mode_filter)
+
+        if event_filter:
+            qs = qs.filter(event_type=event_filter)
+        if q:
+            search_q = (
+                Q(message_text__icontains=q)
+                | Q(recipient_email__icontains=q)
+                | Q(recipient_username__icontains=q)
+                | Q(recipient_display__icontains=q)
+                | Q(bot_username__icontains=q)
+                | Q(event_type__icontains=q)
+                | Q(error_message__icontains=q)
+            )
+            try:
+                search_q |= Q(chat_id=int(q))
+            except (TypeError, ValueError):
+                pass
+            qs = qs.filter(search_q)
+
+        total = qs.count()
+        rows = list(qs.order_by("-created_at")[offset : offset + limit])
+        policy = get_telegram_policy()
+        return _no_store_response(
+            {
+                "verbose_logging_enabled": bool(policy.get("verbose_logging_enabled", False)),
+                "total": total,
+                "counts": {
+                    "total": counts["total"] or 0,
+                    "sent": counts["sent"] or 0,
+                    "failed": counts["failed"] or 0,
+                    "retry": counts["retry"] or 0,
+                    "dead": counts["dead"] or 0,
+                    "auth_error": counts["auth_error"] or 0,
+                },
+                "results": [_serialize_telegram_delivery_log(row) for row in rows],
+            }
+        )
+
+    def delete(self, request):
+        raw_days = request.query_params.get("older_than_days")
+        if raw_days is not None and str(raw_days).strip() != "":
+            try:
+                days = int(raw_days)
+            except (TypeError, ValueError):
+                return _no_store_response(
+                    {"error": "older_than_days must be a positive integer."},
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+            if days < 1:
+                return _no_store_response(
+                    {"error": "older_than_days must be a positive integer."},
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+            cutoff = timezone.now() - timedelta(days=days)
+            deleted, _ = TelegramDeliveryLog.objects.filter(created_at__lte=cutoff).delete()
+        else:
+            deleted, _ = TelegramDeliveryLog.objects.all().delete()
+        return _no_store_response({"deleted": deleted})

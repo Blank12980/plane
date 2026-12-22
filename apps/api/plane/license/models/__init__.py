@@ -10,13 +10,26 @@ from .instance import (
     InstanceConfiguration,
     InstanceEdition,
 )
-from .email_notification import EmailNotificationSettings
+from .email_notification import (
+    SMTP_LOG_STATUS_FAILED,
+    SMTP_LOG_STATUS_SENT,
+    SMTP_LOG_STATUSES,
+    EmailNotificationSettings,
+    SmtpDeliveryLog,
+)
 from .mcp import DEFAULT_MCP_ALLOWED_SCOPES, McpSettings
 from .telegram import (
     TELEGRAM_DELIVERY_MODE_CLOUDFLARE_WORKER,
     TELEGRAM_DELIVERY_MODE_POLLING,
     TELEGRAM_DELIVERY_MODE_WEBHOOK,
     TELEGRAM_DELIVERY_MODES,
+    TELEGRAM_LOG_STATUS_AUTH_ERROR,
+    TELEGRAM_LOG_STATUS_DEAD,
+    TELEGRAM_LOG_STATUS_FAILED,
+    TELEGRAM_LOG_STATUS_RETRY,
+    TELEGRAM_LOG_STATUS_SENT,
+    TELEGRAM_LOG_STATUSES,
+    TelegramDeliveryLog,
     TelegramSettings,
 )
 from .ai import (

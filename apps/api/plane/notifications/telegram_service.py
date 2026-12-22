@@ -148,6 +148,7 @@ def get_telegram_policy() -> dict:
         "allow_immediate_delivery": bool(row.allow_immediate_delivery),
         "include_comment_body_allowed": bool(row.include_comment_body_allowed),
         "rate_limit_per_user_per_minute": int(row.rate_limit_per_user_per_minute),
+        "verbose_logging_enabled": bool(row.verbose_logging_enabled),
         "active": is_active,
     }
     try:
@@ -466,6 +467,12 @@ def unlink_user_telegram(user: User, *, notify_chat: bool = True) -> bool:
         return False
 
     chat_id = link.telegram_chat_id
+    recipient_hint = {
+        "user_id": user.id,
+        "email": user.email,
+        "username": link.telegram_username,
+        "display": user.display_name or " ".join(filter(None, [link.first_name, link.last_name])).strip(),
+    }
     now = timezone.now()
     with transaction.atomic():
         link.delete()
@@ -489,6 +496,7 @@ def unlink_user_telegram(user: User, *, notify_chat: bool = True) -> bool:
                     event_type="system.unlinked",
                     chat_id=chat_id,
                     details="Уведомления больше не будут приходить.",
+                    recipient_hint=recipient_hint,
                 )
         else:
             client = get_bot_client()
@@ -497,6 +505,8 @@ def unlink_user_telegram(user: User, *, notify_chat: bool = True) -> bool:
                     client.send_message(
                         chat_id=chat_id,
                         text="🔌 Ваш аккаунт Gizmo отвязан от Telegram. Уведомления больше не будут приходить.",
+                        event_type="system.unlinked",
+                        recipient_hint=recipient_hint,
                     )
                 except TelegramAPIError:
                     pass
@@ -547,7 +557,7 @@ def send_test_telegram_message(user: User) -> dict:
             f"{footer}"
         )
         try:
-            client.send_message(chat_id=link.telegram_chat_id, text=text)
+            client.send_message(chat_id=link.telegram_chat_id, text=text, event_type="system.test")
         except TelegramAPIError as exc:
             if exc.is_blocked_or_unreachable_chat:
                 link.is_active = False
@@ -682,7 +692,7 @@ def handle_telegram_update(update: dict) -> None:
 
     if reply:
         try:
-            client.send_message(chat_id=chat_id, text=reply)
+            client.send_message(chat_id=chat_id, text=reply, event_type=f"bot.{raw_cmd.lstrip('/')}")
         except TelegramAPIError as exc:
             logger.warning("Failed to reply to Telegram command: %s", redact_telegram_secrets(exc))
 

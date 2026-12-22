@@ -758,6 +758,7 @@ class PlaygroundSmtpEndpoint(BaseAPIView):
                 to=[receiver_email],
                 connection=connection_obj,
             )
+            msg._gizmo_source = "playground"
             if body_html:
                 msg.attach_alternative(body_html, "text/html")
             msg.send(fail_silently=False)
@@ -924,7 +925,12 @@ class PlaygroundTelegramEndpoint(BaseAPIView):
             start = time.monotonic()
             safe_html = f"<b>🧪 Gizmo Playground</b>\n{html.escape(message)}"
             try:
-                result = client.send_message(chat_id=link.telegram_chat_id, text=safe_html, parse_mode="HTML")
+                result = client.send_message(
+                    chat_id=link.telegram_chat_id,
+                    text=safe_html,
+                    parse_mode="HTML",
+                    event_type="playground",
+                )
                 return _no_store(
                     {
                         "ok": True,

@@ -9,6 +9,7 @@ import { observer } from "mobx-react";
 import useSWR from "swr";
 import { TOAST_TYPE, setToast } from "@plane/propel/toast";
 import { Loader, ToggleSwitch } from "@plane/ui";
+import { cn } from "@plane/utils";
 // components
 import { PageWrapper } from "@/components/common/page-wrapper";
 // hooks
@@ -18,6 +19,14 @@ import type { Route } from "./+types/page";
 // local
 import { InstanceEmailForm } from "./email-config-form";
 import { EmailNotificationPolicySection } from "./email-notifications-policy";
+import { SmtpLogsTab } from "./smtp-logs-tab";
+
+type TEmailTab = "settings" | "logs";
+
+const EMAIL_TABS: { key: TEmailTab; label: string }[] = [
+  { key: "settings", label: "Настройки SMTP и политика" },
+  { key: "logs", label: "Подробные логи SMTP" },
+];
 
 const InstanceEmailPage = observer(function InstanceEmailPage(_props: Route.ComponentProps) {
   // store
@@ -25,6 +34,7 @@ const InstanceEmailPage = observer(function InstanceEmailPage(_props: Route.Comp
 
   const { isLoading } = useSWR("INSTANCE_CONFIGURATIONS", () => fetchInstanceConfigurations());
 
+  const [activeTab, setActiveTab] = useState<TEmailTab>("settings");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSMTPEnabled, setIsSMTPEnabled] = useState(false);
 
@@ -83,22 +93,44 @@ const InstanceEmailPage = observer(function InstanceEmailPage(_props: Route.Comp
         ),
       }}
     >
-      {isSMTPEnabled && !isLoading && (
+      <div className="mb-6 flex flex-wrap items-center gap-1 border-b border-subtle">
+        {EMAIL_TABS.map((tab) => (
+          <button
+            key={tab.key}
+            type="button"
+            onClick={() => setActiveTab(tab.key)}
+            className={cn("-mb-px border-b-2 px-4 py-2 text-13 transition-colors", {
+              "border-primary text-primary": activeTab === tab.key,
+              "border-transparent text-tertiary hover:text-secondary": activeTab !== tab.key,
+            })}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {activeTab === "settings" ? (
         <>
-          {formattedConfig ? (
-            <InstanceEmailForm config={formattedConfig} />
-          ) : (
-            <Loader className="space-y-10">
-              <Loader.Item height="50px" width="75%" />
-              <Loader.Item height="50px" width="75%" />
-              <Loader.Item height="50px" width="40%" />
-              <Loader.Item height="50px" width="40%" />
-              <Loader.Item height="50px" width="20%" />
-            </Loader>
+          {isSMTPEnabled && !isLoading && (
+            <>
+              {formattedConfig ? (
+                <InstanceEmailForm config={formattedConfig} />
+              ) : (
+                <Loader className="space-y-10">
+                  <Loader.Item height="50px" width="75%" />
+                  <Loader.Item height="50px" width="75%" />
+                  <Loader.Item height="50px" width="40%" />
+                  <Loader.Item height="50px" width="40%" />
+                  <Loader.Item height="50px" width="20%" />
+                </Loader>
+              )}
+            </>
           )}
+          {!isLoading && <EmailNotificationPolicySection />}
         </>
+      ) : (
+        <SmtpLogsTab />
       )}
-      {!isLoading && <EmailNotificationPolicySection />}
     </PageWrapper>
   );
 });

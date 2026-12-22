@@ -38,6 +38,8 @@ from .user import InstanceUserEndpoint, InstanceUserPasswordEndpoint
 from .mcp import McpSettingsEndpoint, McpTokensEndpoint, McpActivityEndpoint, McpOAuthConnectionsEndpoint
 from .notifications import (
     EmailNotificationSettingsEndpoint,
+    SmtpDeliveryLogsEndpoint,
+    TelegramDeliveryLogsEndpoint,
     TelegramLinksEndpoint,
     TelegramSettingsEndpoint,
     TelegramVerifyEndpoint,

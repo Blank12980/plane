@@ -177,6 +177,22 @@ export function EmailNotificationPolicySection() {
           />
         </div>
 
+        <div className="flex items-center justify-between gap-4 border-t border-subtle pt-4">
+          <div>
+            <div className="text-13 font-medium text-primary">Подробное логирование отправки SMTP</div>
+            <div className="text-12 text-tertiary">
+              Сохраняет все исходящие письма (отправитель, получатели, тема, текст, HTML, вложения и статус) для
+              отладки. Включайте только на время диагностики — в журнале могут оказаться ссылки входа и коды
+              подтверждения.
+            </div>
+          </div>
+          <ToggleSwitch
+            value={draft.verbose_logging_enabled}
+            onChange={(value) => setDraft({ ...draft, verbose_logging_enabled: value })}
+            size="sm"
+          />
+        </div>
+
         <div className="grid gap-4 border-t border-subtle pt-4 sm:grid-cols-2">
           <label className="space-y-1 text-13">
             <span className="block font-medium text-primary">Интервал сводки (минут)</span>

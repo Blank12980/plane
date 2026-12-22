@@ -148,6 +148,7 @@ export type TEmailNotificationAdminSettings = {
   batch_interval_minutes: number;
   include_comment_body: boolean;
   rate_limit_per_user_per_hour: number;
+  verbose_logging_enabled: boolean;
 };
 
 export type TEmailNotificationAdminOverview = {
@@ -200,6 +201,7 @@ export type TTelegramAdminSettings = {
   allow_immediate_delivery: boolean;
   include_comment_body_allowed: boolean;
   rate_limit_per_user_per_minute: number;
+  verbose_logging_enabled: boolean;
 };
 
 export type TTelegramAdminOverview = {
@@ -236,6 +238,7 @@ export type TTelegramAdminUpdate = Partial<{
   allow_immediate_delivery: boolean;
   include_comment_body_allowed: boolean;
   rate_limit_per_user_per_minute: number;
+  verbose_logging_enabled: boolean;
 }>;
 
 export type TTelegramWorkerSecretsResult = {
@@ -277,4 +280,117 @@ export type TTelegramAdminLink = {
   linked_at: string | null;
   last_notified_at: string | null;
   last_error: string;
+};
+
+// ---- God Mode: Verbose SMTP & Telegram delivery logs ----
+
+export type TSmtpDeliveryLogStatus = "sent" | "failed";
+
+export type TSmtpDeliveryLogAttachment = {
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+};
+
+export type TSmtpDeliveryLogItem = {
+  id: string;
+  status: TSmtpDeliveryLogStatus;
+  from_email: string;
+  to_emails: string[];
+  cc_emails: string[];
+  bcc_emails: string[];
+  subject: string;
+  body_preview: string;
+  has_html: boolean;
+  attachments_count: number;
+  smtp_host: string;
+  smtp_port: number | null;
+  source: string;
+  error_message: string;
+  duration_ms: number | null;
+  created_at: string | null;
+};
+
+export type TSmtpDeliveryLogDetail = TSmtpDeliveryLogItem & {
+  reply_to: string[];
+  body_text: string;
+  body_html: string;
+  body_truncated: boolean;
+  attachments: TSmtpDeliveryLogAttachment[];
+  use_tls: boolean;
+  use_ssl: boolean;
+};
+
+export type TSmtpDeliveryLogListResponse = {
+  verbose_logging_enabled: boolean;
+  total: number;
+  counts: {
+    total: number;
+    sent: number;
+    failed: number;
+  };
+  results: TSmtpDeliveryLogItem[];
+};
+
+export type TSmtpDeliveryLogQuery = {
+  q?: string;
+  status?: TSmtpDeliveryLogStatus | "";
+  source?: string;
+  days?: number;
+  limit?: number;
+  offset?: number;
+};
+
+export type TTelegramDeliveryLogStatus = "sent" | "failed" | "retry" | "dead" | "auth_error";
+
+export type TTelegramDeliveryLogItem = {
+  id: string;
+  status: TTelegramDeliveryLogStatus;
+  delivery_mode: string;
+  bot_username: string;
+  chat_id: number;
+  recipient_user_id: string | null;
+  recipient_email: string;
+  recipient_username: string;
+  recipient_display: string;
+  event_type: string;
+  message_preview: string;
+  http_status: number | null;
+  error_code: number | null;
+  error_message: string;
+  proxy_used: boolean;
+  duration_ms: number | null;
+  created_at: string | null;
+};
+
+export type TTelegramDeliveryLogDetail = TTelegramDeliveryLogItem & {
+  delivery_id: string;
+  parse_mode: string;
+  message_text: string;
+  payload: Record<string, unknown>;
+  telegram_message_id: number | null;
+};
+
+export type TTelegramDeliveryLogListResponse = {
+  verbose_logging_enabled: boolean;
+  total: number;
+  counts: {
+    total: number;
+    sent: number;
+    failed: number;
+    retry: number;
+    dead: number;
+    auth_error: number;
+  };
+  results: TTelegramDeliveryLogItem[];
+};
+
+export type TTelegramDeliveryLogQuery = {
+  q?: string;
+  status?: TTelegramDeliveryLogStatus | "";
+  delivery_mode?: TTelegramDeliveryMode | "";
+  event_type?: string;
+  days?: number;
+  limit?: number;
+  offset?: number;
 };

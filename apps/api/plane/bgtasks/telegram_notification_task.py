@@ -440,6 +440,7 @@ def send_telegram_notification_batch(self, receiver_id, telegram_notification_id
                 text=message_html,
                 parse_mode="HTML",
                 disable_web_page_preview=True,
+                event_type=str((first.data or {}).get("event_type") or first.entity_name or "notification"),
             )
         except TelegramAPIError as exc:
             safe_error = redact_bot_token(exc.description)[:500]

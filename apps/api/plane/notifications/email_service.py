@@ -173,6 +173,7 @@ def get_email_notification_policy() -> dict:
         "batch_interval_minutes": int(row.batch_interval_minutes),
         "include_comment_body": bool(row.include_comment_body),
         "rate_limit_per_user_per_hour": int(row.rate_limit_per_user_per_hour),
+        "verbose_logging_enabled": bool(row.verbose_logging_enabled),
         "smtp_enabled": smtp["enable_smtp"],
         "smtp_configured": smtp["smtp_configured"],
         "email_from": smtp["email_from"],
@@ -327,6 +328,7 @@ def send_time_budget_email(
         to=[receiver_email],
         connection=connection,
     )
+    msg._gizmo_source = "notification"
     msg.attach_alternative(html_content, "text/html")
     msg.send(fail_silently=False)
     return True

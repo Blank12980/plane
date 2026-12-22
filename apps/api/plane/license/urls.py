@@ -29,6 +29,8 @@ from plane.license.api.views import (
     McpSettingsEndpoint,
     McpTokensEndpoint,
     EmailNotificationSettingsEndpoint,
+    SmtpDeliveryLogsEndpoint,
+    TelegramDeliveryLogsEndpoint,
     TelegramLinksEndpoint,
     TelegramSettingsEndpoint,
     TelegramVerifyEndpoint,
@@ -139,7 +141,23 @@ urlpatterns = [
         EmailNotificationSettingsEndpoint.as_view(),
         name="instance-email-notifications",
     ),
+    path(
+        "email-notifications/logs/",
+        SmtpDeliveryLogsEndpoint.as_view(),
+        name="instance-email-notifications-logs",
+    ),
+    path(
+        "email-notifications/logs/<uuid:pk>/",
+        SmtpDeliveryLogsEndpoint.as_view(),
+        name="instance-email-notifications-log-detail",
+    ),
     path("telegram/", TelegramSettingsEndpoint.as_view(), name="instance-telegram"),
+    path("telegram/logs/", TelegramDeliveryLogsEndpoint.as_view(), name="instance-telegram-logs"),
+    path(
+        "telegram/logs/<uuid:pk>/",
+        TelegramDeliveryLogsEndpoint.as_view(),
+        name="instance-telegram-log-detail",
+    ),
     path("telegram/verify/", TelegramVerifyEndpoint.as_view(), name="instance-telegram-verify"),
     path("telegram/webhook/", TelegramWebhookManageEndpoint.as_view(), name="instance-telegram-webhook"),
     path(

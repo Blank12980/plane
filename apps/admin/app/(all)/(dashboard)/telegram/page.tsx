@@ -15,14 +15,16 @@ import type { Route } from "./+types/page";
 import { TelegramBotTab } from "./bot-tab";
 import { TelegramGuideTab } from "./guide-tab";
 import { TelegramLinksTab } from "./links-tab";
+import { TelegramLogsTab } from "./logs-tab";
 import { TelegramPolicyTab } from "./policy-tab";
 
-type TTab = "bot" | "policy" | "links" | "guide";
+type TTab = "bot" | "policy" | "links" | "logs" | "guide";
 
 const TABS: { key: TTab; label: string }[] = [
   { key: "bot", label: "Бот и подключение" },
   { key: "policy", label: "Политика уведомлений" },
   { key: "links", label: "Привязанные пользователи" },
+  { key: "logs", label: "Подробные логи" },
   { key: "guide", label: "Инструкция" },
 ];
 
@@ -64,6 +66,7 @@ function TelegramAdminPage(_props: Route.ComponentProps) {
       {activeTab === "bot" && <TelegramBotTab />}
       {activeTab === "policy" && <TelegramPolicyTab />}
       {activeTab === "links" && <TelegramLinksTab />}
+      {activeTab === "logs" && <TelegramLogsTab />}
       {activeTab === "guide" && <TelegramGuideTab />}
     </PageWrapper>
   );

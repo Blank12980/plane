@@ -150,6 +150,7 @@ class CloudflareWorkerClient:
         status: str | None = None,
         details: str | None = None,
         issue_url: str | None = None,
+        recipient_hint: dict[str, Any] | None = None,
     ) -> WorkerDeliveryResult:
         payload: dict[str, Any] = {
             "delivery_id": str(delivery_id),
@@ -169,6 +170,32 @@ class CloudflareWorkerClient:
 
         raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         ts, sig = sign_worker_request(self._hmac_secret, raw_body)
+        start = time.monotonic()
+
+        def _finalize(result: WorkerDeliveryResult) -> WorkerDeliveryResult:
+            duration_ms = max(0, int(round((time.monotonic() - start) * 1000)))
+            from plane.notifications.delivery_logging import (
+                format_worker_event_preview,
+                is_telegram_verbose_logging_enabled,
+                record_telegram_delivery_log,
+            )
+
+            if is_telegram_verbose_logging_enabled():
+                record_telegram_delivery_log(
+                    status=result.outcome,
+                    delivery_mode="cloudflare_worker",
+                    chat_id=int(chat_id),
+                    message_text=format_worker_event_preview(payload),
+                    event_type=event_type,
+                    delivery_id=str(delivery_id),
+                    payload=payload,
+                    http_status=result.status_code,
+                    error_message=result.error,
+                    proxy_used=False,
+                    duration_ms=duration_ms,
+                    recipient_hint=recipient_hint,
+                )
+            return result
 
         try:
             with requests.Session() as session:
@@ -185,9 +212,17 @@ class CloudflareWorkerClient:
                     allow_redirects=False,
                 )
         except requests.Timeout:
-            return WorkerDeliveryResult(outcome="retry", status_code=504, error="Worker request timed out.")
+            return _finalize(
+                WorkerDeliveryResult(outcome="retry", status_code=504, error="Worker request timed out.")
+            )
         except requests.RequestException as exc:
-            return WorkerDeliveryResult(outcome="retry", status_code=502, error=f"Worker network error: {type(exc).__name__}")
+            return _finalize(
+                WorkerDeliveryResult(
+                    outcome="retry",
+                    status_code=502,
+                    error=f"Worker network error: {type(exc).__name__}",
+                )
+            )
 
         code = response.status_code
         retry_after = self._parse_retry_after(response.headers.get("Retry-After"))
@@ -201,38 +236,46 @@ class CloudflareWorkerClient:
 
         if code == 200:
             if isinstance(body_json, dict) and body_json.get("status") == "sent":
-                return WorkerDeliveryResult(outcome="sent", status_code=200)
-            return WorkerDeliveryResult(
-                outcome="retry",
-                status_code=200,
-                error="Unexpected 200 response from Worker (missing JSON status=sent).",
+                return _finalize(WorkerDeliveryResult(outcome="sent", status_code=200))
+            return _finalize(
+                WorkerDeliveryResult(
+                    outcome="retry",
+                    status_code=200,
+                    error="Unexpected 200 response from Worker (missing JSON status=sent).",
+                )
             )
 
         if code in (401, 403):
-            return WorkerDeliveryResult(
-                outcome="auth_error",
-                status_code=code,
-                error=f"Worker rejected HMAC signature (HTTP {code}). Check secret and clock sync.",
+            return _finalize(
+                WorkerDeliveryResult(
+                    outcome="auth_error",
+                    status_code=code,
+                    error=f"Worker rejected HMAC signature (HTTP {code}). Check secret and clock sync.",
+                )
             )
 
         if code in (400, 413, 422):
             status_val = body_json.get("status") if isinstance(body_json, dict) else ""
             err_msg = f"Worker permanent failure (HTTP {code}" + (f", status={status_val})" if status_val else ")")
-            return WorkerDeliveryResult(outcome="dead", status_code=code, error=err_msg)
+            return _finalize(WorkerDeliveryResult(outcome="dead", status_code=code, error=err_msg))
 
         if code == 429:
-            return WorkerDeliveryResult(
-                outcome="retry",
-                status_code=429,
-                retry_after=retry_after,
-                error="Rate limited by Worker/Telegram (HTTP 429).",
+            return _finalize(
+                WorkerDeliveryResult(
+                    outcome="retry",
+                    status_code=429,
+                    retry_after=retry_after,
+                    error="Rate limited by Worker/Telegram (HTTP 429).",
+                )
             )
 
-        return WorkerDeliveryResult(
-            outcome="retry",
-            status_code=code,
-            retry_after=retry_after,
-            error=f"Worker temporary error (HTTP {code}).",
+        return _finalize(
+            WorkerDeliveryResult(
+                outcome="retry",
+                status_code=code,
+                retry_after=retry_after,
+                error=f"Worker temporary error (HTTP {code}).",
+            )
         )
 
     def check_health(self) -> dict:
