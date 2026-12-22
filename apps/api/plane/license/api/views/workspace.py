@@ -12,11 +12,12 @@ from django.utils import timezone
 # Module imports
 from plane.app.views.base import BaseAPIView
 from plane.license.api.permissions import InstanceAdminPermission
-from plane.db.models import User, Workspace, WorkspaceMember, Project, ProjectMember
+from plane.db.models import User, Workspace, WorkspaceSlugAlias, WorkspaceMember, Project, ProjectMember
 from plane.app.serializers import WorkspaceMemberAdminSerializer
 from plane.license.api.serializers import WorkspaceSerializer
 from plane.license.workspace_access import promote_explicit_workspace_membership
 from plane.utils.constants import RESTRICTED_WORKSPACE_SLUGS
+from plane.utils.workspace_slug import normalize_workspace_slug
 
 
 class InstanceWorkSpaceAvailabilityCheckEndpoint(BaseAPIView):
@@ -31,8 +32,13 @@ class InstanceWorkSpaceAvailabilityCheckEndpoint(BaseAPIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        workspace = Workspace.objects.filter(slug__iexact=slug).exists() or slug in RESTRICTED_WORKSPACE_SLUGS
-        return Response({"status": not workspace}, status=status.HTTP_200_OK)
+        normalized = normalize_workspace_slug(slug)
+        taken = (
+            Workspace.objects.filter(slug__iexact=normalized).exists()
+            or WorkspaceSlugAlias.objects.filter(slug__iexact=normalized, deleted_at__isnull=True).exists()
+            or normalized in RESTRICTED_WORKSPACE_SLUGS
+        )
+        return Response({"status": not taken}, status=status.HTTP_200_OK)
 
 
 class InstanceWorkSpaceEndpoint(BaseAPIView):

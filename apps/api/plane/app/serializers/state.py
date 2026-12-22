@@ -11,6 +11,13 @@ from plane.db.models import State, StateGroup
 
 class StateSerializer(BaseSerializer):
     order = serializers.FloatField(required=False)
+    issue_count = serializers.SerializerMethodField()
+
+    def get_issue_count(self, obj):
+        count = getattr(obj, "issue_count", None)
+        if count is None:
+            return None
+        return int(count)
 
     class Meta:
         model = State
@@ -25,12 +32,13 @@ class StateSerializer(BaseSerializer):
             "description",
             "sequence",
             "order",
+            "issue_count",
         ]
-        read_only_fields = ["workspace", "project"]
+        read_only_fields = ["workspace", "project", "issue_count"]
 
     def validate(self, attrs):
         if attrs.get("group") == StateGroup.TRIAGE.value:
-            raise serializers.ValidationError("Cannot create triage state")
+            raise serializers.ValidationError("Cannot create or move a state to triage")
         return attrs
 
 

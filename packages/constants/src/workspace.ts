@@ -77,6 +77,12 @@ export const RESTRICTED_URLS: string[] = [
   "licenses",
   "instances",
   "instance",
+  "mail",
+  "messanger",
+  "client",
+  "auth",
+  "internal",
+  "static",
 ];
 
 export const ROLE = {

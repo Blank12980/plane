@@ -42,6 +42,11 @@ from .workspace.base import (
     WorkspaceThemeViewSet,
     ExportWorkspaceUserActivityEndpoint,
 )
+from .workspace.slug_alias import (
+    WorkspaceSlugResolveEndpoint,
+    WorkspaceSlugChangeEndpoint,
+    WorkspaceSlugAliasViewSet,
+)
 
 from .workspace.draft import WorkspaceDraftIssueViewSet
 

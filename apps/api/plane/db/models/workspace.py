@@ -10,6 +10,8 @@ from typing import Optional, Any
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
+from django.db.models import Q
+from django.db.models.functions import Lower
 
 # Module imports
 from .base import BaseModel
@@ -168,10 +170,23 @@ class Workspace(BaseModel):
 
         # If it's a soft delete and the model still exists (not hard deleted)
         if soft and hasattr(self, "deleted_at") and self.deleted_at:
+            from plane.utils.workspace_slug import invalidate_workspace_slug_cache
+
+            original_slug = self.slug
+            alias_slugs = list(
+                WorkspaceSlugAlias.objects.filter(workspace=self, deleted_at__isnull=True).values_list(
+                    "slug", flat=True
+                )
+            )
+            WorkspaceSlugAlias.objects.filter(workspace=self, deleted_at__isnull=True).update(
+                deleted_at=self.deleted_at,
+                is_active=False,
+            )
             # Use the deleted_at timestamp to update the slug
             deletion_timestamp: int = int(self.deleted_at.timestamp())
             self.slug = f"{self.slug}__{deletion_timestamp}"
             self.save(update_fields=["slug"])
+            invalidate_workspace_slug_cache(original_slug, *alias_slugs)
 
         return result
 
@@ -180,6 +195,37 @@ class Workspace(BaseModel):
         verbose_name_plural = "Workspaces"
         db_table = "workspaces"
         ordering = ("-created_at",)
+
+
+class WorkspaceSlugAlias(BaseModel):
+    workspace = models.ForeignKey(
+        "db.Workspace",
+        on_delete=models.CASCADE,
+        related_name="slug_aliases",
+    )
+    slug = models.SlugField(max_length=48, db_index=True, validators=[slug_validator])
+    is_active = models.BooleanField(default=True, db_index=True)
+
+    def save(self, *args, **kwargs):
+        if self.slug:
+            self.slug = self.slug.strip().lower()
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.slug} -> {self.workspace.slug}"
+
+    class Meta:
+        verbose_name = "Workspace Slug Alias"
+        verbose_name_plural = "Workspace Slug Aliases"
+        db_table = "workspace_slug_aliases"
+        ordering = ("-created_at",)
+        constraints = [
+            models.UniqueConstraint(
+                Lower("slug"),
+                condition=Q(deleted_at__isnull=True),
+                name="workspace_slug_alias_unique_lower_slug_active",
+            )
+        ]
 
 
 class WorkspaceBaseModel(BaseModel):

@@ -19,6 +19,33 @@ export enum EUserWorkspaceRoles {
   CLIENT = 3,
 }
 
+export interface IWorkspaceSlugAlias {
+  readonly id: string;
+  slug: string;
+  is_active: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface IWorkspaceSlugResolveResponse {
+  workspace_id: string;
+  canonical_slug: string;
+  requested_slug: string;
+  is_alias: boolean;
+}
+
+export interface IWorkspaceSlugCheckResponse {
+  status: boolean;
+  reason?: string | null;
+  is_own_alias?: boolean;
+}
+
+export interface IChangeWorkspaceSlugPayload {
+  new_slug: string;
+  confirm_slug: string;
+  keep_previous_as_alias?: boolean;
+}
+
 export interface IWorkspace {
   readonly id: string;
   readonly owner: IUser;
@@ -35,6 +62,7 @@ export interface IWorkspace {
   total_projects?: number;
   role: number;
   timezone: string;
+  aliases?: IWorkspaceSlugAlias[];
 }
 
 export interface IWorkspaceLite {

@@ -12,6 +12,7 @@ import { StateItem } from "@/components/project-states";
 type TStateList = {
   groupKey: TStateGroups;
   groupedStates: Record<string, IState[]>;
+  allProjectStates: IState[];
   states: IState[];
   stateOperationsCallbacks: TStateOperationsCallbacks;
   shouldTrackEvents: boolean;
@@ -23,6 +24,7 @@ export const StateList = observer(function StateList(props: TStateList) {
   const {
     groupKey,
     groupedStates,
+    allProjectStates,
     states,
     stateOperationsCallbacks,
     shouldTrackEvents,
@@ -34,9 +36,10 @@ export const StateList = observer(function StateList(props: TStateList) {
     <>
       {states.map((state: IState) => (
         <StateItem
-          key={state?.name}
+          key={state.id}
           groupKey={groupKey}
           groupedStates={groupedStates}
+          allProjectStates={allProjectStates}
           totalStates={states.length || 0}
           state={state}
           disabled={disabled}

@@ -24,6 +24,8 @@ import { useWorkspace } from "@/hooks/store/use-workspace";
 import { useUserPermissions } from "@/hooks/store/user";
 // gizmo web components
 import { DeleteWorkspaceSection } from "@/plane-web/components/workspace/delete-workspace-section";
+// local imports
+import { WorkspaceUrlSettings } from "./workspace-url-settings";
 
 const defaultValues: Partial<IWorkspace> = {
   name: "",
@@ -243,29 +245,6 @@ export const WorkspaceDetails = observer(function WorkspaceDetails() {
               />
             </div>
             <div className="flex flex-col gap-2">
-              <h4 className="text-body-sm-medium text-tertiary">{t("workspace_settings.settings.general.url")}</h4>
-              <Controller
-                control={control}
-                name="url"
-                render={({ field: { onChange, ref } }) => (
-                  <Input
-                    id="url"
-                    name="url"
-                    type="url"
-                    value={`${
-                      typeof window !== "undefined" &&
-                      window.location.origin.replace("http://", "").replace("https://", "")
-                    }/${currentWorkspace.slug}`}
-                    onChange={onChange}
-                    ref={ref}
-                    hasError={Boolean(errors.url)}
-                    className="w-full cursor-not-allowed rounded-md !bg-layer-1"
-                    disabled
-                  />
-                )}
-              />
-            </div>
-            <div className="flex flex-col gap-2">
               <h4 className="text-body-sm-medium text-tertiary">
                 {t("workspace_settings.settings.general.workspace_timezone")}
               </h4>
@@ -295,6 +274,9 @@ export const WorkspaceDetails = observer(function WorkspaceDetails() {
             </Button>
           </div>
         )}
+      </div>
+      <div className="mt-10">
+        <WorkspaceUrlSettings workspace={currentWorkspace} isAdmin={isAdmin} />
       </div>
       {isAdmin && (
         <div className="mt-10">

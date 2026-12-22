@@ -70,4 +70,10 @@ RESTRICTED_WORKSPACE_SLUGS = [
     "licenses",
     "instances",
     "instance",
+    "mail",
+    "messanger",
+    "client",
+    "auth",
+    "internal",
+    "static",
 ]

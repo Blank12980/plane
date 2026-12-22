@@ -6,6 +6,7 @@
 
 import { useState } from "react";
 import { observer } from "mobx-react";
+import { useTranslation } from "@plane/i18n";
 import { TOAST_TYPE, setToast } from "@plane/propel/toast";
 import type { IState, TStateOperationsCallbacks } from "@plane/types";
 // components
@@ -20,6 +21,7 @@ type TStateUpdate = {
 
 export const StateUpdate = observer(function StateUpdate(props: TStateUpdate) {
   const { state, updateStateCallback, handleClose } = props;
+  const { t } = useTranslation();
   // states
   const [loader, setLoader] = useState(false);
 
@@ -31,32 +33,40 @@ export const StateUpdate = observer(function StateUpdate(props: TStateUpdate) {
   const onSubmit = async (formData: Partial<IState>) => {
     if (!state.id) return { status: "error" };
 
+    setLoader(true);
     try {
-      await updateStateCallback(state.id, formData);
+      await updateStateCallback(state.id, {
+        name: formData.name,
+        description: formData.description,
+        color: formData.color,
+        group: formData.group ?? state.group,
+      });
       setToast({
         type: TOAST_TYPE.SUCCESS,
         title: "Успешно!",
-        message: "Состояние обновлено.",
+        message: "Статус обновлён.",
       });
       handleClose();
       return { status: "success" };
     } catch (error) {
-      const errorStatus = error as { status: number };
+      const errorStatus = error as { status?: number };
       if (errorStatus?.status === 400) {
         setToast({
           type: TOAST_TYPE.ERROR,
           title: "Ошибка!",
-          message: "Состояние с таким названием уже существует. Укажите другое название.",
+          message: "Статус с таким названием уже существует. Укажите другое название.",
         });
         return { status: "already_exists" };
       } else {
         setToast({
           type: TOAST_TYPE.ERROR,
           title: "Ошибка!",
-          message: "Не удалось обновить состояние. Попробуйте ещё раз.",
+          message: "Не удалось обновить статус. Попробуйте ещё раз.",
         });
         return { status: "error" };
       }
+    } finally {
+      setLoader(false);
     }
   };
 
@@ -66,7 +76,7 @@ export const StateUpdate = observer(function StateUpdate(props: TStateUpdate) {
       onSubmit={onSubmit}
       onCancel={onCancel}
       buttonDisabled={loader}
-      buttonTitle={loader ? `Updating` : `Update`}
+      buttonTitle={loader ? t("project_settings.states.form.saving") : t("project_settings.states.form.save")}
     />
   );
 });

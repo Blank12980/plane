@@ -15,6 +15,16 @@ urlpatterns = [
         name="project-states",
     ),
     path(
+        "workspaces/<str:slug>/projects/<uuid:project_id>/states/apply-default/",
+        StateViewSet.as_view({"post": "apply_default_model"}),
+        name="project-states-apply-default",
+    ),
+    path(
+        "workspaces/<str:slug>/projects/<uuid:project_id>/states/copy-from/",
+        StateViewSet.as_view({"post": "copy_from_project"}),
+        name="project-states-copy-from",
+    ),
+    path(
         "workspaces/<str:slug>/projects/<uuid:project_id>/states/<uuid:pk>/",
         StateViewSet.as_view({"get": "retrieve", "patch": "partial_update", "delete": "destroy"}),
         name="project-state",

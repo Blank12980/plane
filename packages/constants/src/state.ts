@@ -28,13 +28,13 @@ export const STATE_GROUPS: {
   unstarted: {
     key: "unstarted",
     label: "Не начато",
-    defaultStateName: "На уточнении",
+    defaultStateName: "Уточнения",
     color: "#3f76ff",
   },
   started: {
     key: "started",
     label: "В процессе",
-    defaultStateName: "В работе",
+    defaultStateName: "Разработка",
     color: "#f59e0b",
   },
   completed: {

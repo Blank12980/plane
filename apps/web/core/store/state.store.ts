@@ -47,7 +47,18 @@ export interface IStateStore {
     stateId: string,
     data: Partial<IState>
   ) => Promise<IState | undefined>;
-  deleteState: (workspaceSlug: string, projectId: string, stateId: string) => Promise<void>;
+  deleteState: (
+    workspaceSlug: string,
+    projectId: string,
+    stateId: string,
+    replacementStateId?: string
+  ) => Promise<void>;
+  applyDefaultStates: (
+    workspaceSlug: string,
+    projectId: string,
+    data?: { migrate_in_progress?: boolean }
+  ) => Promise<IState[]>;
+  copyStatesFromProject: (workspaceSlug: string, projectId: string, sourceProjectId: string) => Promise<IState[]>;
   markStateAsDefault: (workspaceSlug: string, projectId: string, stateId: string) => Promise<void>;
   moveStatePosition: (
     workspaceSlug: string,
@@ -86,6 +97,8 @@ export class StateStore implements IStateStore {
       createState: action,
       updateState: action,
       deleteState: action,
+      applyDefaultStates: action,
+      copyStatesFromProject: action,
       // state actions
       markStateAsDefault: action,
       moveStatePosition: action,
@@ -125,10 +138,10 @@ export class StateStore implements IStateStore {
 
     // Ensure all STATE_GROUPS are present
     const allGroups = Object.keys(STATE_GROUPS).reduce(
-      (acc, group) => ({
-        ...acc,
-        [group]: groupedStates[group] || [],
-      }),
+      (acc, group) => {
+        acc[group] = groupedStates[group] || [];
+        return acc;
+      },
       {} as Record<string, IState[]>
     );
 
@@ -209,6 +222,19 @@ export class StateStore implements IStateStore {
     return projectStates?.find((state) => state.default)?.id;
   });
 
+  private replaceProjectStates = (projectId: string, statesResponse: IState[]) => {
+    const incomingIds = new Set(statesResponse.map((state) => state.id));
+    Object.keys(this.stateMap).forEach((id) => {
+      if (this.stateMap[id]?.project_id === projectId && !incomingIds.has(id)) {
+        delete this.stateMap[id];
+      }
+    });
+    statesResponse.forEach((state) => {
+      set(this.stateMap, [state.id], state);
+    });
+    set(this.fetchedMap, projectId, true);
+  };
+
   /**
    * fetches the stateMap of a project
    * @param workspaceSlug
@@ -218,10 +244,7 @@ export class StateStore implements IStateStore {
   fetchProjectStates = async (workspaceSlug: string, projectId: string) => {
     const statesResponse = await this.stateService.getStates(workspaceSlug, projectId);
     runInAction(() => {
-      statesResponse.forEach((state) => {
-        set(this.stateMap, [state.id], state);
-      });
-      set(this.fetchedMap, projectId, true);
+      this.replaceProjectStates(projectId, statesResponse);
     });
     return statesResponse;
   };
@@ -287,6 +310,11 @@ export class StateStore implements IStateStore {
         set(this.stateMap, [stateId], { ...this.stateMap?.[stateId], ...data });
       });
       const response = await this.stateService.patchState(workspaceSlug, projectId, stateId, data);
+      if (response && response.id) {
+        runInAction(() => {
+          set(this.stateMap, [response.id], { ...this.stateMap?.[response.id], ...response });
+        });
+      }
       return response;
     } catch (error) {
       runInAction(() => {
@@ -305,13 +333,31 @@ export class StateStore implements IStateStore {
    * @param projectId
    * @param stateId
    */
-  deleteState = async (workspaceSlug: string, projectId: string, stateId: string) => {
+  deleteState = async (workspaceSlug: string, projectId: string, stateId: string, replacementStateId?: string) => {
     if (!this.stateMap?.[stateId]) return;
-    await this.stateService.deleteState(workspaceSlug, projectId, stateId).then(() => {
-      runInAction(() => {
-        delete this.stateMap[stateId];
-      });
+    await this.stateService.deleteState(workspaceSlug, projectId, stateId, replacementStateId);
+    runInAction(() => {
+      delete this.stateMap[stateId];
     });
+    if (replacementStateId) {
+      await this.fetchProjectStates(workspaceSlug, projectId);
+    }
+  };
+
+  applyDefaultStates = async (workspaceSlug: string, projectId: string, data?: { migrate_in_progress?: boolean }) => {
+    const statesResponse = await this.stateService.applyDefaultStates(workspaceSlug, projectId, data);
+    runInAction(() => {
+      this.replaceProjectStates(projectId, statesResponse);
+    });
+    return statesResponse;
+  };
+
+  copyStatesFromProject = async (workspaceSlug: string, projectId: string, sourceProjectId: string) => {
+    const statesResponse = await this.stateService.copyStatesFromProject(workspaceSlug, projectId, sourceProjectId);
+    runInAction(() => {
+      this.replaceProjectStates(projectId, statesResponse);
+    });
+    return statesResponse;
   };
 
   /**

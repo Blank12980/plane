@@ -6,10 +6,14 @@
 
 import { API_BASE_URL } from "@plane/constants";
 import type {
+  IChangeWorkspaceSlugPayload,
   IWorkspace,
   IWorkspaceMemberMe,
   IWorkspaceMember,
   IWorkspaceMemberInvitation,
+  IWorkspaceSlugAlias,
+  IWorkspaceSlugCheckResponse,
+  IWorkspaceSlugResolveResponse,
   ILastActiveWorkspaceDetails,
   IWorkspaceSearchResults,
   IProductUpdateResponse,
@@ -197,8 +201,86 @@ export class WorkspaceService extends APIService {
       });
   }
 
-  async workspaceSlugCheck(slug: string): Promise<any> {
-    return this.get(`/api/workspace-slug-check/?slug=${slug}`)
+  async workspaceSlugCheck(
+    slug: string,
+    params?: { workspace_slug?: string; for_primary?: boolean }
+  ): Promise<IWorkspaceSlugCheckResponse> {
+    return this.get("/api/workspace-slug-check/", {
+      params: {
+        slug,
+        ...(params?.workspace_slug ? { workspace_slug: params.workspace_slug } : {}),
+        ...(params?.for_primary ? { for_primary: "true" } : {}),
+      },
+    })
+      .then((response) => response?.data)
+      .catch((error) => {
+        throw error?.response?.data;
+      });
+  }
+
+  async resolveWorkspaceSlug(slug: string): Promise<IWorkspaceSlugResolveResponse> {
+    return this.get("/api/workspace-slug-resolve/", {
+      params: { slug },
+    })
+      .then((response) => response?.data)
+      .catch((error) => {
+        throw error?.response;
+      });
+  }
+
+  async changeWorkspaceSlug(workspaceSlug: string, payload: IChangeWorkspaceSlugPayload): Promise<IWorkspace> {
+    return this.post(`/api/workspaces/${workspaceSlug}/change-slug/`, payload)
+      .then((response) => response?.data)
+      .catch((error) => {
+        throw error?.response?.data;
+      });
+  }
+
+  async listWorkspaceSlugAliases(workspaceSlug: string): Promise<IWorkspaceSlugAlias[]> {
+    return this.get(`/api/workspaces/${workspaceSlug}/slug-aliases/`)
+      .then((response) => response?.data)
+      .catch((error) => {
+        throw error?.response?.data;
+      });
+  }
+
+  async createWorkspaceSlugAlias(
+    workspaceSlug: string,
+    data: { slug: string; is_active?: boolean }
+  ): Promise<IWorkspaceSlugAlias> {
+    return this.post(`/api/workspaces/${workspaceSlug}/slug-aliases/`, data)
+      .then((response) => response?.data)
+      .catch((error) => {
+        throw error?.response?.data;
+      });
+  }
+
+  async updateWorkspaceSlugAlias(
+    workspaceSlug: string,
+    aliasId: string,
+    data: Partial<Pick<IWorkspaceSlugAlias, "slug" | "is_active">>
+  ): Promise<IWorkspaceSlugAlias> {
+    return this.patch(`/api/workspaces/${workspaceSlug}/slug-aliases/${aliasId}/`, data)
+      .then((response) => response?.data)
+      .catch((error) => {
+        throw error?.response?.data;
+      });
+  }
+
+  async deleteWorkspaceSlugAlias(workspaceSlug: string, aliasId: string): Promise<void> {
+    return this.delete(`/api/workspaces/${workspaceSlug}/slug-aliases/${aliasId}/`)
+      .then(() => undefined)
+      .catch((error) => {
+        throw error?.response?.data;
+      });
+  }
+
+  async makeWorkspaceSlugAliasPrimary(
+    workspaceSlug: string,
+    aliasId: string,
+    payload: { confirm_slug: string; keep_previous_as_alias?: boolean }
+  ): Promise<IWorkspace> {
+    return this.post(`/api/workspaces/${workspaceSlug}/slug-aliases/${aliasId}/make-primary/`, payload)
       .then((response) => response?.data)
       .catch((error) => {
         throw error?.response?.data;

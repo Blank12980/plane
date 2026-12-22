@@ -7,6 +7,7 @@
 import { useState } from "react";
 import { observer } from "mobx-react";
 // gizmo imports
+import { useTranslation } from "@plane/i18n";
 import type { TStateOperationsCallbacks } from "@plane/types";
 import { cn } from "@plane/utils";
 
@@ -18,6 +19,7 @@ type TStateMarksAsDefault = {
 
 export const StateMarksAsDefault = observer(function StateMarksAsDefault(props: TStateMarksAsDefault) {
   const { stateId, isDefault, markStateAsDefaultCallback } = props;
+  const { t } = useTranslation();
   // states
   const [isLoading, setIsLoading] = useState(false);
 
@@ -26,24 +28,27 @@ export const StateMarksAsDefault = observer(function StateMarksAsDefault(props: 
     setIsLoading(true);
 
     try {
-      setIsLoading(false);
       await markStateAsDefaultCallback(stateId);
-      setIsLoading(false);
-    } catch {
+    } finally {
       setIsLoading(false);
     }
   };
 
   return (
     <button
+      type="button"
       className={cn(
         "text-11 whitespace-nowrap transition-colors",
         isDefault ? "text-tertiary" : "text-secondary hover:text-primary"
       )}
       disabled={isDefault || isLoading}
-      onClick={handleMarkAsDefault}
+      onClick={() => void handleMarkAsDefault()}
     >
-      {isLoading ? "Marking as default" : isDefault ? `Default` : `Mark as default`}
+      {isLoading
+        ? t("project_settings.states.options.marking_as_default")
+        : isDefault
+          ? t("project_settings.states.options.default_badge")
+          : t("project_settings.states.options.mark_as_default")}
     </button>
   );
 });

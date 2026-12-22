@@ -12,6 +12,7 @@ from .user import UserLiteSerializer, UserAdminLiteSerializer
 
 from plane.db.models import (
     Workspace,
+    WorkspaceSlugAlias,
     WorkspaceMember,
     WorkspaceMemberInvite,
     WorkspaceTheme,
@@ -28,6 +29,7 @@ from plane.db.models import (
 )
 from plane.utils.constants import RESTRICTED_WORKSPACE_SLUGS
 from plane.utils.url import contains_url
+from plane.utils.workspace_slug import check_workspace_slug_availability, normalize_workspace_slug
 from plane.utils.content_validator import (
     validate_html_content,
     validate_binary_data,
@@ -39,10 +41,25 @@ from django.core.exceptions import ValidationError
 import re
 
 
+class WorkspaceSlugAliasSerializer(BaseSerializer):
+    class Meta:
+        model = WorkspaceSlugAlias
+        fields = ["id", "slug", "is_active", "created_at", "updated_at"]
+        read_only_fields = ["id", "created_at", "updated_at"]
+
+
 class WorkSpaceSerializer(DynamicBaseSerializer):
     total_members = serializers.IntegerField(read_only=True)
     logo_url = serializers.CharField(read_only=True)
     role = serializers.IntegerField(read_only=True)
+    aliases = serializers.SerializerMethodField()
+
+    def get_aliases(self, obj):
+        prefetched = getattr(obj, "prefetched_slug_aliases", None)
+        if prefetched is not None:
+            return WorkspaceSlugAliasSerializer(prefetched, many=True).data
+        queryset = obj.slug_aliases.filter(deleted_at__isnull=True).order_by("-created_at")
+        return WorkspaceSlugAliasSerializer(queryset, many=True).data
 
     def validate_name(self, value):
         # Check if the name contains a URL
@@ -51,15 +68,30 @@ class WorkSpaceSerializer(DynamicBaseSerializer):
         return value
 
     def validate_slug(self, value):
+        normalized = normalize_workspace_slug(value)
         # Check if the slug is restricted
-        if value in RESTRICTED_WORKSPACE_SLUGS:
+        if normalized in RESTRICTED_WORKSPACE_SLUGS:
             raise serializers.ValidationError("Slug is not valid")
         # Slug should only contain alphanumeric characters, hyphens, and underscores
-        if not re.match(r"^[a-zA-Z0-9_-]+$", value):
+        if not re.match(r"^[a-z0-9_-]+$", normalized):
             raise serializers.ValidationError(
                 "Slug can only contain letters, numbers, hyphens (-), and underscores (_)"
             )
-        return value
+        if self.instance is None:
+            available, reason, _ = check_workspace_slug_availability(normalized)
+            if not available and reason in ("taken", "alias_taken"):
+                raise serializers.ValidationError("Slug is already in use")
+        return normalized
+
+    def update(self, instance, validated_data):
+        if "slug" in validated_data and normalize_workspace_slug(validated_data["slug"]) != normalize_workspace_slug(
+            instance.slug
+        ):
+            raise serializers.ValidationError(
+                {"slug": "Use the workspace slug change endpoint with confirmation to change URL."}
+            )
+        validated_data.pop("slug", None)
+        return super().update(instance, validated_data)
 
     class Meta:
         model = Workspace

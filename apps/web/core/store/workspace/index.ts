@@ -9,8 +9,10 @@ import { action, computed, observable, makeObservable, runInAction } from "mobx"
 // types
 import { computedFn } from "mobx-utils";
 import type {
+  IChangeWorkspaceSlugPayload,
   IWorkspaceSidebarNavigationItem,
   IWorkspace,
+  IWorkspaceSlugAlias,
   IWorkspaceSidebarNavigation,
   IWorkspaceUserPropertiesResponse,
 } from "@plane/types";
@@ -45,6 +47,19 @@ export interface IWorkspaceRootStore {
   // crud actions
   createWorkspace: (data: Partial<IWorkspace>) => Promise<IWorkspace>;
   updateWorkspace: (workspaceSlug: string, data: Partial<IWorkspace>) => Promise<IWorkspace>;
+  changeWorkspaceSlug: (workspaceSlug: string, payload: IChangeWorkspaceSlugPayload) => Promise<IWorkspace>;
+  createSlugAlias: (workspaceSlug: string, data: { slug: string; is_active?: boolean }) => Promise<IWorkspaceSlugAlias>;
+  updateSlugAlias: (
+    workspaceSlug: string,
+    aliasId: string,
+    data: Partial<Pick<IWorkspaceSlugAlias, "slug" | "is_active">>
+  ) => Promise<IWorkspaceSlugAlias>;
+  deleteSlugAlias: (workspaceSlug: string, aliasId: string) => Promise<void>;
+  makeSlugAliasPrimary: (
+    workspaceSlug: string,
+    aliasId: string,
+    payload: { confirm_slug: string; keep_previous_as_alias?: boolean }
+  ) => Promise<IWorkspace>;
   updateWorkspaceLogo: (workspaceSlug: string, logoURL: string) => void;
   deleteWorkspace: (workspaceSlug: string) => Promise<void>;
   fetchSidebarNavigationPreferences: (workspaceSlug: string) => Promise<void>;
@@ -104,6 +119,11 @@ export abstract class BaseWorkspaceRootStore implements IWorkspaceRootStore {
       fetchWorkspaces: action,
       createWorkspace: action,
       updateWorkspace: action,
+      changeWorkspaceSlug: action,
+      createSlugAlias: action,
+      updateSlugAlias: action,
+      deleteSlugAlias: action,
+      makeSlugAliasPrimary: action,
       updateWorkspaceLogo: action,
       deleteWorkspace: action,
       fetchSidebarNavigationPreferences: action,
@@ -217,6 +237,87 @@ export abstract class BaseWorkspaceRootStore implements IWorkspaceRootStore {
       }
       return res;
     });
+
+  private applyPrimarySlugChange = (oldSlug: string, updated: IWorkspace) => {
+    runInAction(() => {
+      const existing = this.workspaces[updated.id];
+      set(this.workspaces, [updated.id], existing ? { ...existing, ...updated } : updated);
+      if (oldSlug !== updated.slug) {
+        if (this.navigationPreferencesMap[oldSlug]) {
+          this.navigationPreferencesMap[updated.slug] = this.navigationPreferencesMap[oldSlug];
+          delete this.navigationPreferencesMap[oldSlug];
+        }
+        if (this.projectNavigationPreferencesMap[oldSlug]) {
+          this.projectNavigationPreferencesMap[updated.slug] = this.projectNavigationPreferencesMap[oldSlug];
+          delete this.projectNavigationPreferencesMap[oldSlug];
+        }
+      }
+    });
+    this.user.permission.migrateWorkspaceSlug(oldSlug, updated.slug);
+  };
+
+  changeWorkspaceSlug = async (workspaceSlug: string, payload: IChangeWorkspaceSlugPayload) => {
+    const updated = await this.workspaceService.changeWorkspaceSlug(workspaceSlug, payload);
+    this.applyPrimarySlugChange(workspaceSlug, updated);
+    return updated;
+  };
+
+  createSlugAlias = async (workspaceSlug: string, data: { slug: string; is_active?: boolean }) => {
+    const alias = await this.workspaceService.createWorkspaceSlugAlias(workspaceSlug, data);
+    const workspace = this.getWorkspaceBySlug(workspaceSlug);
+    if (workspace) {
+      runInAction(() => {
+        const currentAliases = workspace.aliases ?? [];
+        set(this.workspaces, [workspace.id, "aliases"], [alias, ...currentAliases]);
+      });
+    }
+    return alias;
+  };
+
+  updateSlugAlias = async (
+    workspaceSlug: string,
+    aliasId: string,
+    data: Partial<Pick<IWorkspaceSlugAlias, "slug" | "is_active">>
+  ) => {
+    const updatedAlias = await this.workspaceService.updateWorkspaceSlugAlias(workspaceSlug, aliasId, data);
+    const workspace = this.getWorkspaceBySlug(workspaceSlug);
+    if (workspace) {
+      runInAction(() => {
+        const currentAliases = workspace.aliases ?? [];
+        set(
+          this.workspaces,
+          [workspace.id, "aliases"],
+          currentAliases.map((alias) => (alias.id === aliasId ? updatedAlias : alias))
+        );
+      });
+    }
+    return updatedAlias;
+  };
+
+  deleteSlugAlias = async (workspaceSlug: string, aliasId: string) => {
+    await this.workspaceService.deleteWorkspaceSlugAlias(workspaceSlug, aliasId);
+    const workspace = this.getWorkspaceBySlug(workspaceSlug);
+    if (workspace) {
+      runInAction(() => {
+        const currentAliases = workspace.aliases ?? [];
+        set(
+          this.workspaces,
+          [workspace.id, "aliases"],
+          currentAliases.filter((alias) => alias.id !== aliasId)
+        );
+      });
+    }
+  };
+
+  makeSlugAliasPrimary = async (
+    workspaceSlug: string,
+    aliasId: string,
+    payload: { confirm_slug: string; keep_previous_as_alias?: boolean }
+  ) => {
+    const updated = await this.workspaceService.makeWorkspaceSlugAliasPrimary(workspaceSlug, aliasId, payload);
+    this.applyPrimarySlugChange(workspaceSlug, updated);
+    return updated;
+  };
 
   /**
    * update workspace using the workspace slug and new workspace data

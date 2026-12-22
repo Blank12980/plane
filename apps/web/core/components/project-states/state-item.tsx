@@ -16,10 +16,11 @@ import { DropIndicator } from "@plane/ui";
 import { cn, getCurrentStateSequence } from "@plane/utils";
 // components
 import { StateItemTitle, StateUpdate } from "@/components/project-states";
-// helpers
+
 type TStateItem = {
   groupKey: TStateGroups;
   groupedStates: Record<string, IState[]>;
+  allProjectStates: IState[];
   totalStates: number;
   state: IState;
   stateOperationsCallbacks: TStateOperationsCallbacks;
@@ -32,6 +33,7 @@ export const StateItem = observer(function StateItem(props: TStateItem) {
   const {
     groupKey,
     groupedStates,
+    allProjectStates,
     totalStates,
     state,
     stateOperationsCallbacks,
@@ -46,12 +48,13 @@ export const StateItem = observer(function StateItem(props: TStateItem) {
   const [isDragging, setIsDragging] = useState(false);
   const [isDraggedOver, setIsDraggedOver] = useState(false);
   const [closestEdge, setClosestEdge] = useState<string | null>(null);
-  // derived values
-  const isDraggable = totalStates === 1 ? false : true;
+  // derived values: allow dragging even if a group has 1 state so users can move it between groups
+  const isDraggable = allProjectStates.length > 1;
   const commonStateItemListProps = {
     stateCount: totalStates,
-    state: state,
-    setUpdateStateModal: setUpdateStateModal,
+    allProjectStates,
+    state,
+    setUpdateStateModal,
   };
 
   const handleStateSequence = useCallback(
@@ -68,55 +71,58 @@ export const StateItem = observer(function StateItem(props: TStateItem) {
 
   useEffect(() => {
     const elementRef = draggableElementRef.current;
-    const initialData: TDraggableData = { groupKey: groupKey, id: state.id };
+    const initialData: TDraggableData = { groupKey, id: state.id };
 
-    if (elementRef && state) {
-      combine(
-        draggable({
-          element: elementRef,
-          getInitialData: () => initialData,
-          onDragStart: () => setIsDragging(true),
-          onDrop: () => setIsDragging(false),
-          canDrag: () => isDraggable && !disabled,
-        }),
-        dropTargetForElements({
-          element: elementRef,
-          getData: ({ input, element }) =>
-            attachClosestEdge(initialData, {
-              input,
-              element,
-              allowedEdges: ["top", "bottom"],
-            }),
-          onDragEnter: (args) => {
-            setIsDraggedOver(true);
-            setClosestEdge(extractClosestEdge(args.self.data));
-          },
-          onDragLeave: () => {
-            setIsDraggedOver(false);
-            setClosestEdge(null);
-          },
-          onDrop: (data) => {
-            setIsDraggedOver(false);
-            const { self, source } = data;
-            const sourceData = source.data as TDraggableData;
-            const destinationData = self.data as TDraggableData;
+    if (!elementRef || !state) return;
 
-            if (sourceData && destinationData && sourceData.id) {
-              const destinationGroupKey = destinationData.groupKey;
-              const edge = extractClosestEdge(destinationData) || undefined;
-              const payload: Partial<IState> = {
-                id: sourceData.id,
-                group: destinationGroupKey,
-                sequence: getCurrentStateSequence(groupedStates[destinationGroupKey], destinationData, edge),
-              };
-              handleStateSequence(payload);
-            }
-          },
-        })
-      );
-    }
+    return combine(
+      draggable({
+        element: elementRef,
+        getInitialData: () => initialData,
+        onDragStart: () => setIsDragging(true),
+        onDrop: () => setIsDragging(false),
+        canDrag: () => isDraggable && !disabled,
+      }),
+      dropTargetForElements({
+        element: elementRef,
+        getData: ({ input, element }) =>
+          attachClosestEdge(initialData, {
+            input,
+            element,
+            allowedEdges: ["top", "bottom"],
+          }),
+        onDragEnter: (args) => {
+          setIsDraggedOver(true);
+          setClosestEdge(extractClosestEdge(args.self.data));
+        },
+        onDrag: (args) => {
+          setClosestEdge(extractClosestEdge(args.self.data));
+        },
+        onDragLeave: () => {
+          setIsDraggedOver(false);
+          setClosestEdge(null);
+        },
+        onDrop: (data) => {
+          setIsDraggedOver(false);
+          setClosestEdge(null);
+          const { self, source } = data;
+          const sourceData = source.data as TDraggableData;
+          const destinationData = self.data as TDraggableData;
+
+          if (sourceData && destinationData && sourceData.id && sourceData.id !== destinationData.id) {
+            const destinationGroupKey = destinationData.groupKey;
+            const edge = extractClosestEdge(destinationData) || undefined;
+            const payload: Partial<IState> = {
+              id: sourceData.id,
+              group: destinationGroupKey,
+              sequence: getCurrentStateSequence(groupedStates[destinationGroupKey] ?? [], destinationData, edge),
+            };
+            void handleStateSequence(payload);
+          }
+        },
+      })
+    );
   }, [draggableElementRef, state, groupKey, isDraggable, groupedStates, handleStateSequence, disabled]);
-  // DND ends
 
   if (updateStateModal)
     return (
@@ -137,7 +143,7 @@ export const StateItem = observer(function StateItem(props: TStateItem) {
         className={cn(
           "group relative rounded-sm border border-subtle bg-surface-1 px-3.5 py-3",
           isDragging ? `opacity-50` : `opacity-100`,
-          totalStates === 1 ? `cursor-auto` : `cursor-grab`,
+          !isDraggable || disabled ? `cursor-auto` : `cursor-grab`,
           stateItemClassName
         )}
       >

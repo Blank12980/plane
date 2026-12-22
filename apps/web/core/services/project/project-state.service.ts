@@ -72,8 +72,39 @@ export class ProjectStateService extends APIService {
       });
   }
 
-  async deleteState(workspaceSlug: string, projectId: string, stateId: string): Promise<any> {
-    return this.delete(`/api/workspaces/${workspaceSlug}/projects/${projectId}/states/${stateId}/`)
+  async deleteState(
+    workspaceSlug: string,
+    projectId: string,
+    stateId: string,
+    replacementStateId?: string
+  ): Promise<any> {
+    return this.delete(
+      `/api/workspaces/${workspaceSlug}/projects/${projectId}/states/${stateId}/`,
+      replacementStateId ? { replacement_state_id: replacementStateId } : undefined,
+      replacementStateId ? { params: { replacement_state_id: replacementStateId } } : undefined
+    )
+      .then((response) => response?.data)
+      .catch((error) => {
+        throw error?.response;
+      });
+  }
+
+  async applyDefaultStates(
+    workspaceSlug: string,
+    projectId: string,
+    data?: { migrate_in_progress?: boolean }
+  ): Promise<IState[]> {
+    return this.post(`/api/workspaces/${workspaceSlug}/projects/${projectId}/states/apply-default/`, data ?? {})
+      .then((response) => response?.data)
+      .catch((error) => {
+        throw error?.response;
+      });
+  }
+
+  async copyStatesFromProject(workspaceSlug: string, projectId: string, sourceProjectId: string): Promise<IState[]> {
+    return this.post(`/api/workspaces/${workspaceSlug}/projects/${projectId}/states/copy-from/`, {
+      source_project_id: sourceProjectId,
+    })
       .then((response) => response?.data)
       .catch((error) => {
         throw error?.response;

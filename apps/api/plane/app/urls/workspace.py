@@ -23,6 +23,9 @@ from plane.app.views import (
     WorkspaceMemberUserEndpoint,
     WorkspaceMemberUserViewsEndpoint,
     WorkSpaceAvailabilityCheckEndpoint,
+    WorkspaceSlugResolveEndpoint,
+    WorkspaceSlugChangeEndpoint,
+    WorkspaceSlugAliasViewSet,
     UserLastProjectWithWorkspaceEndpoint,
     WorkspaceThemeViewSet,
     WorkspaceUserProfileStatsEndpoint,
@@ -83,6 +86,31 @@ urlpatterns = [
         "workspace-slug-check/",
         WorkSpaceAvailabilityCheckEndpoint.as_view(),
         name="workspace-availability",
+    ),
+    path(
+        "workspace-slug-resolve/",
+        WorkspaceSlugResolveEndpoint.as_view(),
+        name="workspace-slug-resolve",
+    ),
+    path(
+        "workspaces/<str:slug>/change-slug/",
+        WorkspaceSlugChangeEndpoint.as_view(),
+        name="workspace-change-slug",
+    ),
+    path(
+        "workspaces/<str:slug>/slug-aliases/",
+        WorkspaceSlugAliasViewSet.as_view({"get": "list", "post": "create"}),
+        name="workspace-slug-aliases",
+    ),
+    path(
+        "workspaces/<str:slug>/slug-aliases/<uuid:pk>/",
+        WorkspaceSlugAliasViewSet.as_view({"patch": "partial_update", "delete": "destroy"}),
+        name="workspace-slug-alias-detail",
+    ),
+    path(
+        "workspaces/<str:slug>/slug-aliases/<uuid:pk>/make-primary/",
+        WorkspaceSlugAliasViewSet.as_view({"post": "make_primary"}),
+        name="workspace-slug-alias-make-primary",
     ),
     path(
         "workspaces/",

@@ -16,6 +16,7 @@ from .user import (
 )
 from .workspace import (
     WorkSpaceSerializer,
+    WorkspaceSlugAliasSerializer,
     WorkSpaceMemberSerializer,
     WorkSpaceMemberInviteSerializer,
     WorkspaceLiteSerializer,

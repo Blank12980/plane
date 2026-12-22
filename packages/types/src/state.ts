@@ -17,6 +17,7 @@ export interface IState {
   sequence: number;
   workspace_id: string;
   order: number;
+  issue_count?: number | null;
 }
 
 export interface IStateLite {
@@ -33,7 +34,7 @@ export interface IStateResponse {
 export type TStateOperationsCallbacks = {
   createState: (data: Partial<IState>) => Promise<IState>;
   updateState: (stateId: string, data: Partial<IState>) => Promise<IState | undefined>;
-  deleteState: (stateId: string) => Promise<void>;
+  deleteState: (stateId: string, replacementStateId?: string) => Promise<void>;
   moveStatePosition: (stateId: string, data: Partial<IState>) => Promise<void>;
   markStateAsDefault: (stateId: string) => Promise<void>;
 };

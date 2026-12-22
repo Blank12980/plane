@@ -31,39 +31,45 @@ DEFAULT_STATES = [
         "default": True,
     },
     {
-        "name": "На уточнении",
-        "color": "#3F76FF",
-        "sequence": 25000,
-        "group": StateGroup.UNSTARTED.value,
-    },
-    {
-        "name": "В работе",
-        "color": "#F59E0B",
-        "sequence": 35000,
+        "name": "Дизайн",
+        "color": "#EC4899",
+        "sequence": 20000,
         "group": StateGroup.STARTED.value,
     },
     {
-        "name": "На ревью",
-        "color": "#8B5CF6",
-        "sequence": 40000,
+        "name": "Разработка",
+        "color": "#F59E0B",
+        "sequence": 30000,
         "group": StateGroup.STARTED.value,
     },
     {
         "name": "Тестирование",
         "color": "#06B6D4",
-        "sequence": 42500,
+        "sequence": 40000,
+        "group": StateGroup.STARTED.value,
+    },
+    {
+        "name": "Ревью",
+        "color": "#8B5CF6",
+        "sequence": 50000,
+        "group": StateGroup.STARTED.value,
+    },
+    {
+        "name": "Уточнения",
+        "color": "#3F76FF",
+        "sequence": 60000,
         "group": StateGroup.STARTED.value,
     },
     {
         "name": "Готово",
         "color": "#46A758",
-        "sequence": 45000,
+        "sequence": 70000,
         "group": StateGroup.COMPLETED.value,
     },
     {
         "name": "Triage",
         "color": "#4E5355",
-        "sequence": 65000,
+        "sequence": 85000,
         "group": StateGroup.TRIAGE.value,
     },
 ]
@@ -123,7 +129,7 @@ class State(ProjectBaseModel):
 
     def save(self, *args, **kwargs):
         self.slug = slugify(self.name)
-        if self._state.adding:
+        if self._state.adding and self.sequence == 65535:
             # Get the maximum sequence value from the database
             last_id = State.objects.filter(project=self.project).aggregate(largest=models.Max("sequence"))["largest"]
             # if last_id is not None

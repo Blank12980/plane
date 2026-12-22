@@ -38,12 +38,13 @@ from plane.db.models import (
     Issue,
     IssueActivity,
     Workspace,
+    WorkspaceSlugAlias,
     WorkspaceMember,
     WorkspaceTheme,
     Profile,
 )
 from plane.app.permissions import ROLE, allow_permission
-from plane.utils.constants import RESTRICTED_WORKSPACE_SLUGS
+from plane.utils.workspace_slug import check_workspace_slug_availability, normalize_workspace_slug
 from plane.license.utils.instance_value import get_configuration_value
 from plane.bgtasks.workspace_seed_task import workspace_seed
 from plane.bgtasks.event_tracking_task import track_event
@@ -80,7 +81,18 @@ class WorkSpaceViewSet(BaseViewSet):
         )
 
         return (
-            self.filter_queryset(super().get_queryset().select_related("owner"))
+            self.filter_queryset(
+                super()
+                .get_queryset()
+                .select_related("owner")
+                .prefetch_related(
+                    Prefetch(
+                        "slug_aliases",
+                        queryset=WorkspaceSlugAlias.objects.filter(deleted_at__isnull=True).order_by("-created_at"),
+                        to_attr="prefetched_slug_aliases",
+                    )
+                )
+            )
             .order_by("name")
             .filter(
                 workspace_member__member=self.request.user,
@@ -239,7 +251,12 @@ class UserWorkSpacesEndpoint(BaseAPIView):
                 Prefetch(
                     "workspace_member",
                     queryset=WorkspaceMember.objects.filter(member=request.user, is_active=True),
-                )
+                ),
+                Prefetch(
+                    "slug_aliases",
+                    queryset=WorkspaceSlugAlias.objects.filter(deleted_at__isnull=True).order_by("-created_at"),
+                    to_attr="prefetched_slug_aliases",
+                ),
             )
             .annotate(role=role, total_members=member_count)
             .filter(workspace_member__member=request.user, workspace_member__is_active=True)
@@ -265,8 +282,30 @@ class WorkSpaceAvailabilityCheckEndpoint(BaseAPIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        workspace = Workspace.objects.filter(slug=slug).exists() or slug in RESTRICTED_WORKSPACE_SLUGS
-        return Response({"status": not workspace}, status=status.HTTP_200_OK)
+        for_primary = str(request.GET.get("for_primary", "")).lower() in ("1", "true", "yes")
+        workspace_slug = request.GET.get("workspace_slug")
+        for_primary_workspace = None
+
+        if for_primary and workspace_slug:
+            ws = Workspace.objects.filter(slug__iexact=normalize_workspace_slug(workspace_slug)).first()
+            if (
+                ws is not None
+                and WorkspaceMember.objects.filter(workspace=ws, member=request.user, is_active=True).exists()
+            ):
+                for_primary_workspace = ws
+
+        available, reason, is_own_alias = check_workspace_slug_availability(
+            slug,
+            for_primary_workspace=for_primary_workspace,
+        )
+        return Response(
+            {
+                "status": available,
+                "reason": reason,
+                "is_own_alias": is_own_alias,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class WeekInMonth(Func):

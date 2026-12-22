@@ -4,7 +4,7 @@
  * See the LICENSE file for details.
  */
 
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useMemo, type ReactNode } from "react";
 import { observer } from "mobx-react";
 import Link from "next/link";
 import { useParams, usePathname } from "next/navigation";
@@ -32,6 +32,9 @@ import {
   WORKSPACE_SIDEBAR_PREFERENCES,
   WORKSPACE_PROJECT_NAVIGATION_PREFERENCES,
 } from "@/constants/fetch-keys";
+// helpers
+import { canClientAccessWorkspacePath } from "@/helpers/client-access";
+import { buildCanonicalWorkspacePath, findWorkspaceBySlugOrAlias } from "@/helpers/workspace-redirect";
 // hooks
 import { useFavorite } from "@/hooks/store/use-favorite";
 import { useMember } from "@/hooks/store/use-member";
@@ -41,17 +44,21 @@ import { useWorkspace } from "@/hooks/store/use-workspace";
 import { useUser, useUserPermissions } from "@/hooks/store/user";
 import { usePlatformOS } from "@/hooks/use-platform-os";
 import { useAppRouter } from "@/hooks/use-app-router";
-import { canClientAccessWorkspacePath } from "@/helpers/client-access";
+// services
+import { WorkspaceService } from "@/services/workspace.service";
 
 interface IWorkspaceAuthWrapper {
   children: ReactNode;
   isLoading?: boolean;
 }
 
+const workspaceService = new WorkspaceService();
+
 export const WorkspaceAuthWrapper = observer(function WorkspaceAuthWrapper(props: IWorkspaceAuthWrapper) {
   const { children, isLoading: isParentLoading = false } = props;
   // router params
   const { workspaceSlug } = useParams();
+  const slugString = workspaceSlug?.toString() ?? "";
   const pathname = usePathname();
   const router = useAppRouter();
   // store hooks
@@ -61,7 +68,8 @@ export const WorkspaceAuthWrapper = observer(function WorkspaceAuthWrapper(props
   const {
     workspace: { fetchWorkspaceMembers },
   } = useMember();
-  const { workspaces, fetchSidebarNavigationPreferences, fetchProjectNavigationPreferences } = useWorkspace();
+  const { workspaces, fetchWorkspaces, fetchSidebarNavigationPreferences, fetchProjectNavigationPreferences } =
+    useWorkspace();
   const { isMobile } = usePlatformOS();
   const { loader, workspaceInfoBySlug, fetchUserWorkspaceInfo, fetchUserProjectPermissions, allowPermissions } =
     useUserPermissions();
@@ -72,68 +80,102 @@ export const WorkspaceAuthWrapper = observer(function WorkspaceAuthWrapper(props
     EUserPermissionsLevel.WORKSPACE
   );
   const allWorkspaces = workspaces ? Object.values(workspaces) : undefined;
-  const currentWorkspace =
-    (allWorkspaces && allWorkspaces.find((workspace) => workspace?.slug === workspaceSlug)) || undefined;
-  const currentWorkspaceInfo = workspaceSlug && workspaceInfoBySlug(workspaceSlug.toString());
+  const matchedWorkspace = useMemo(() => findWorkspaceBySlugOrAlias(workspaces, slugString), [workspaces, slugString]);
+  const isKnownAlias = Boolean(matchedWorkspace?.isAlias);
+  const currentWorkspace = matchedWorkspace && !matchedWorkspace.isAlias ? matchedWorkspace.workspace : undefined;
+  const currentWorkspaceInfo = slugString && !isKnownAlias ? workspaceInfoBySlug(slugString) : undefined;
+  const activeSlug = currentWorkspace ? slugString : null;
   const isClient =
     !currentUser?.is_instance_admin && !!currentWorkspaceInfo && currentWorkspaceInfo.role === EUserPermissions.CLIENT;
-  const redirectClient = isClient && !canClientAccessWorkspacePath(pathname, workspaceSlug.toString());
+  const redirectClient = isClient && !canClientAccessWorkspacePath(pathname, slugString);
+
+  // Redirect known alias URLs directly from the client store without firing workspace SWR requests
   useEffect(() => {
-    if (redirectClient) router.replace(`/${workspaceSlug}/client`);
-  }, [redirectClient, router, workspaceSlug]);
+    if (!matchedWorkspace?.isAlias || !slugString) return;
+    const search = typeof window !== "undefined" ? window.location.search : "";
+    const hash = typeof window !== "undefined" ? window.location.hash : "";
+    const target = buildCanonicalWorkspacePath(pathname, slugString, matchedWorkspace.workspace.slug, search, hash);
+    if (target) {
+      router.replace(target);
+    }
+  }, [matchedWorkspace, slugString, pathname, router]);
+
+  useEffect(() => {
+    if (redirectClient && slugString) router.replace(`/${slugString}/client`);
+  }, [redirectClient, router, slugString]);
+
+  // Fallback server resolution if the slug is not yet in the client store (e.g. direct deep link to a newly added alias)
+  const shouldResolveSlug = Boolean(allWorkspaces && !matchedWorkspace && !currentWorkspaceInfo && slugString);
+  const { data: resolvedSlug, isLoading: isResolvingSlug } = useSWR(
+    shouldResolveSlug ? ["WORKSPACE_SLUG_RESOLVE", slugString] : null,
+    () => workspaceService.resolveWorkspaceSlug(slugString),
+    {
+      revalidateIfStale: false,
+      revalidateOnFocus: false,
+      shouldRetryOnError: false,
+    }
+  );
+
+  useEffect(() => {
+    if (!resolvedSlug?.canonical_slug || !resolvedSlug.is_alias || !slugString) return;
+    const search = typeof window !== "undefined" ? window.location.search : "";
+    const hash = typeof window !== "undefined" ? window.location.hash : "";
+    const target = buildCanonicalWorkspacePath(pathname, slugString, resolvedSlug.canonical_slug, search, hash);
+    if (target) {
+      void fetchWorkspaces().catch((error: unknown) => {
+        console.error("Failed to refresh workspaces during alias redirect", error);
+      });
+      router.replace(target);
+    }
+  }, [resolvedSlug, slugString, pathname, router, fetchWorkspaces]);
 
   // fetching user workspace information
   useSWR(
-    workspaceSlug && currentWorkspace ? WORKSPACE_MEMBER_ME_INFORMATION(workspaceSlug.toString()) : null,
-    workspaceSlug && currentWorkspace ? () => fetchUserWorkspaceInfo(workspaceSlug.toString()) : null,
+    activeSlug ? WORKSPACE_MEMBER_ME_INFORMATION(activeSlug) : null,
+    activeSlug ? () => fetchUserWorkspaceInfo(activeSlug) : null,
     { revalidateIfStale: false, revalidateOnFocus: false }
   );
   useSWR(
-    workspaceSlug && currentWorkspace ? WORKSPACE_PROJECTS_ROLES_INFORMATION(workspaceSlug.toString()) : null,
-    workspaceSlug && currentWorkspace ? () => fetchUserProjectPermissions(workspaceSlug.toString()) : null,
+    activeSlug ? WORKSPACE_PROJECTS_ROLES_INFORMATION(activeSlug) : null,
+    activeSlug ? () => fetchUserProjectPermissions(activeSlug) : null,
     { revalidateIfStale: false, revalidateOnFocus: false }
   );
 
   // fetching workspace projects
   useSWR(
-    workspaceSlug && currentWorkspace ? WORKSPACE_PARTIAL_PROJECTS(workspaceSlug.toString()) : null,
-    workspaceSlug && currentWorkspace ? () => fetchPartialProjects(workspaceSlug.toString()) : null,
+    activeSlug ? WORKSPACE_PARTIAL_PROJECTS(activeSlug) : null,
+    activeSlug ? () => fetchPartialProjects(activeSlug) : null,
     { revalidateIfStale: false, revalidateOnFocus: false }
   );
   // fetch workspace members
   useSWR(
-    workspaceSlug && currentWorkspace ? WORKSPACE_MEMBERS(workspaceSlug.toString()) : null,
-    workspaceSlug && currentWorkspace ? () => fetchWorkspaceMembers(workspaceSlug.toString()) : null,
+    activeSlug ? WORKSPACE_MEMBERS(activeSlug) : null,
+    activeSlug ? () => fetchWorkspaceMembers(activeSlug) : null,
     { revalidateIfStale: false, revalidateOnFocus: false }
   );
   // fetch workspace favorite
   useSWR(
-    workspaceSlug && currentWorkspace && canPerformWorkspaceMemberActions
-      ? WORKSPACE_FAVORITE(workspaceSlug.toString())
-      : null,
-    workspaceSlug && currentWorkspace && canPerformWorkspaceMemberActions
-      ? () => fetchFavorite(workspaceSlug.toString())
-      : null,
+    activeSlug && canPerformWorkspaceMemberActions ? WORKSPACE_FAVORITE(activeSlug) : null,
+    activeSlug && canPerformWorkspaceMemberActions ? () => fetchFavorite(activeSlug) : null,
     { revalidateIfStale: false, revalidateOnFocus: false }
   );
   // fetch workspace states
-  useSWR(
-    workspaceSlug ? WORKSPACE_STATES(workspaceSlug.toString()) : null,
-    workspaceSlug ? () => fetchWorkspaceStates(workspaceSlug.toString()) : null,
-    { revalidateIfStale: false, revalidateOnFocus: false }
-  );
+  useSWR(activeSlug ? WORKSPACE_STATES(activeSlug) : null, activeSlug ? () => fetchWorkspaceStates(activeSlug) : null, {
+    revalidateIfStale: false,
+    revalidateOnFocus: false,
+  });
 
   // fetch workspace sidebar preferences
   useSWR(
-    workspaceSlug ? WORKSPACE_SIDEBAR_PREFERENCES(workspaceSlug.toString()) : null,
-    workspaceSlug ? () => fetchSidebarNavigationPreferences(workspaceSlug.toString()) : null,
+    activeSlug ? WORKSPACE_SIDEBAR_PREFERENCES(activeSlug) : null,
+    activeSlug ? () => fetchSidebarNavigationPreferences(activeSlug) : null,
     { revalidateIfStale: false, revalidateOnFocus: false }
   );
 
   // fetch workspace project navigation preferences
   useSWR(
-    workspaceSlug ? WORKSPACE_PROJECT_NAVIGATION_PREFERENCES(workspaceSlug.toString()) : null,
-    workspaceSlug ? () => fetchProjectNavigationPreferences(workspaceSlug.toString()) : null,
+    activeSlug ? WORKSPACE_PROJECT_NAVIGATION_PREFERENCES(activeSlug) : null,
+    activeSlug ? () => fetchProjectNavigationPreferences(activeSlug) : null,
     { revalidateIfStale: false, revalidateOnFocus: false }
   );
 
@@ -147,8 +189,14 @@ export const WorkspaceAuthWrapper = observer(function WorkspaceAuthWrapper(props
     );
   };
 
-  // if list of workspaces are not there then we have to render the spinner
-  if (isParentLoading || allWorkspaces === undefined || loader) {
+  // if list of workspaces are not there, redirecting via alias, or resolving alias on backend, show spinner
+  if (
+    isParentLoading ||
+    allWorkspaces === undefined ||
+    loader ||
+    isKnownAlias ||
+    (shouldResolveSlug && (isResolvingSlug || resolvedSlug?.is_alias))
+  ) {
     return (
       <div className="grid h-full place-items-center rounded-lg border border-subtle p-4">
         <div className="flex flex-col items-center gap-3 text-center">
@@ -169,14 +217,16 @@ export const WorkspaceAuthWrapper = observer(function WorkspaceAuthWrapper(props
             </div>
             <div className="relative flex items-center gap-2">
               <div className="text-13 font-medium">{currentUser?.email}</div>
-              <div
+              <button
+                type="button"
                 className="relative flex h-6 w-6 flex-shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-sm hover:bg-layer-1"
                 onClick={handleSignOut}
+                aria-label="Sign out"
               >
                 <Tooltip tooltipContent={"Sign out"} position="top" className="ml-2" isMobile={isMobile}>
                   <LogOut size={14} />
                 </Tooltip>
-              </div>
+              </button>
             </div>
           </div>
           <div className="relative flex h-full w-full flex-grow flex-col items-center justify-center space-y-3">

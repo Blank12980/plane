@@ -8,8 +8,9 @@ from rest_framework import serializers
 # Module imports
 from .base import BaseSerializer
 from .user import UserLiteSerializer
-from plane.db.models import Workspace
+from plane.db.models import Workspace, WorkspaceSlugAlias
 from plane.utils.constants import RESTRICTED_WORKSPACE_SLUGS
+from plane.utils.workspace_slug import normalize_workspace_slug
 
 
 class WorkspaceSerializer(BaseSerializer):
@@ -19,13 +20,17 @@ class WorkspaceSerializer(BaseSerializer):
     total_members = serializers.IntegerField(read_only=True)
 
     def validate_slug(self, value):
+        normalized = normalize_workspace_slug(value)
         # Check if the slug is restricted
-        if value in RESTRICTED_WORKSPACE_SLUGS:
+        if normalized in RESTRICTED_WORKSPACE_SLUGS:
             raise serializers.ValidationError("Slug is not valid")
-        # Check uniqueness case-insensitively
-        if Workspace.objects.filter(slug__iexact=value).exists():
+        # Check uniqueness case-insensitively against workspaces and active aliases
+        if (
+            Workspace.objects.filter(slug__iexact=normalized).exists()
+            or WorkspaceSlugAlias.objects.filter(slug__iexact=normalized, deleted_at__isnull=True).exists()
+        ):
             raise serializers.ValidationError("Slug is already in use")
-        return value
+        return normalized
 
     class Meta:
         model = Workspace

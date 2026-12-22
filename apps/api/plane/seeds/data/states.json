@@ -10,37 +10,55 @@
   },
   {
     "id": 2,
-    "name": "На уточнении",
-    "color": "#3F76FF",
-    "sequence": 25000,
-    "group": "unstarted",
+    "name": "Дизайн",
+    "color": "#EC4899",
+    "sequence": 20000,
+    "group": "started",
     "default": false,
     "project_id": 1
   },
   {
     "id": 3,
-    "name": "В работе",
+    "name": "Разработка",
     "color": "#F59E0B",
-    "sequence": 35000,
+    "sequence": 30000,
     "group": "started",
     "default": false,
     "project_id": 1
   },
   {
     "id": 4,
-    "name": "Готово",
-    "color": "#46A758",
-    "sequence": 45000,
-    "group": "completed",
+    "name": "Тестирование",
+    "color": "#06B6D4",
+    "sequence": 40000,
+    "group": "started",
     "default": false,
     "project_id": 1
   },
   {
     "id": 5,
-    "name": "На ревью",
+    "name": "Ревью",
     "color": "#8B5CF6",
-    "sequence": 40000,
+    "sequence": 50000,
     "group": "started",
+    "default": false,
+    "project_id": 1
+  },
+  {
+    "id": 6,
+    "name": "Уточнения",
+    "color": "#3F76FF",
+    "sequence": 60000,
+    "group": "started",
+    "default": false,
+    "project_id": 1
+  },
+  {
+    "id": 7,
+    "name": "Готово",
+    "color": "#46A758",
+    "sequence": 70000,
+    "group": "completed",
     "default": false,
     "project_id": 1
   }

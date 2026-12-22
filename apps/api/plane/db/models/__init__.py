@@ -85,6 +85,7 @@ from .view import IssueView
 from .webhook import Webhook, WebhookLog
 from .workspace import (
     Workspace,
+    WorkspaceSlugAlias,
     WorkspaceBaseModel,
     WorkspaceMember,
     WorkspaceMemberInvite,

@@ -14,6 +14,7 @@ import { GroupItem } from "@/components/project-states";
 
 type TGroupList = {
   groupedStates: Record<string, IState[]>;
+  allProjectStates?: IState[];
   stateOperationsCallbacks: TStateOperationsCallbacks;
   isEditable: boolean;
   shouldTrackEvents: boolean;
@@ -25,6 +26,7 @@ type TGroupList = {
 export const GroupList = observer(function GroupList(props: TGroupList) {
   const {
     groupedStates,
+    allProjectStates,
     stateOperationsCallbacks,
     isEditable,
     shouldTrackEvents,
@@ -40,6 +42,7 @@ export const GroupList = observer(function GroupList(props: TGroupList) {
     "completed",
     "cancelled",
   ]);
+  const flattenedStates = allProjectStates ?? Object.values(groupedStates).flat();
 
   const handleGroupCollapse = (groupKey: TStateGroups) => {
     setGroupsExpanded((prev) => {
@@ -69,6 +72,7 @@ export const GroupList = observer(function GroupList(props: TGroupList) {
             groupKey={groupKey}
             states={groupStates}
             groupedStates={groupedStates}
+            allProjectStates={flattenedStates}
             groupsExpanded={groupsExpanded}
             stateOperationsCallbacks={stateOperationsCallbacks}
             isEditable={isEditable}

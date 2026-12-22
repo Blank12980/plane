@@ -54,6 +54,7 @@ export interface IBaseUserPermissionStore {
   // actions
   fetchUserWorkspaceInfo: (workspaceSlug: string) => Promise<IWorkspaceMemberMe>;
   leaveWorkspace: (workspaceSlug: string) => Promise<void>;
+  migrateWorkspaceSlug: (oldSlug: string, newSlug: string) => void;
   fetchUserProjectInfo: (workspaceSlug: string, projectId: string) => Promise<TProjectMembership>;
   fetchUserProjectPermissions: (workspaceSlug: string) => Promise<IUserProjectsRole>;
   joinProject: (workspaceSlug: string, projectId: string) => Promise<void>;
@@ -87,6 +88,7 @@ export abstract class BaseUserPermissionStore implements IBaseUserPermissionStor
       // actions
       fetchUserWorkspaceInfo: action,
       leaveWorkspace: action,
+      migrateWorkspaceSlug: action,
       fetchUserProjectInfo: action,
       fetchUserProjectPermissions: action,
       joinProject: action,
@@ -267,6 +269,24 @@ export abstract class BaseUserPermissionStore implements IBaseUserPermissionStor
       this.loader = false;
       throw error;
     }
+  };
+
+  migrateWorkspaceSlug = (oldSlug: string, newSlug: string) => {
+    if (!oldSlug || !newSlug || oldSlug === newSlug) return;
+    runInAction(() => {
+      if (this.workspaceUserInfo[oldSlug]) {
+        set(this.workspaceUserInfo, [newSlug], this.workspaceUserInfo[oldSlug]);
+        unset(this.workspaceUserInfo, oldSlug);
+      }
+      if (this.workspaceProjectsPermissions[oldSlug]) {
+        set(this.workspaceProjectsPermissions, [newSlug], this.workspaceProjectsPermissions[oldSlug]);
+        unset(this.workspaceProjectsPermissions, oldSlug);
+      }
+      if (this.projectUserInfo[oldSlug]) {
+        set(this.projectUserInfo, [newSlug], this.projectUserInfo[oldSlug]);
+        unset(this.projectUserInfo, oldSlug);
+      }
+    });
   };
 
   /**
